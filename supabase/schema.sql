@@ -422,6 +422,11 @@ begin
 end $$;
 
 -- Privileges ---------------------------------------------------------------
+-- Works whether or not "Grant API access to new tables automatically" was ticked.
+grant usage on schema public to anon, authenticated, service_role;
+grant all on all tables in schema public to service_role;
+grant usage, select on all sequences in schema public to service_role;
+grant execute on all functions in schema public to authenticated, service_role;
 revoke all on public.titles, public.leagues, public.league_secrets, public.league_members, public.players, public.player_ids,
   public.checks, public.check_seasons, public.audit_log from anon, authenticated;
 revoke all on function public.rv_transition(uuid, uuid, text[], text, jsonb, text, text, text) from public, anon, authenticated;
