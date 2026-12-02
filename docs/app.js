@@ -1,0 +1,817 @@
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy } from './rankverify.js';
+
+const cfg = window.RV_CONFIG || {};
+const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
+const sb = configured ? createClient(cfg.supabaseUrl, cfg.supabaseAnonKey) : null;
+const app = document.getElementById('app'), bar = document.getElementById('bar');
+const S = { user: null, name: '', leagues: [], league: null, titles: {}, members: new Map(), me: null, queue: 0, dirty: false, hash: location.hash };
+const STATUS = { player_draft: 'Player drafting', awaiting_staff: 'Awaiting staff', draft: 'Staff draft', passed: 'Passed screening', needs_signoff: 'Needs sign-off', final: 'Final' };
+const PLAYER_STATUS = { player_draft: 'Not sent yet', awaiting_staff: 'With staff', draft: 'With staff', passed: 'In review', needs_signoff: 'In review', final: 'Decided' };
+const MAX_FILE = 50 * 1024 * 1024;
+
+// ---------- small helpers ----------
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  let value;
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'text') e.textContent = v;
+    else if (k === 'value') value = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'checked' || k === 'disabled' || k === 'selected') e[k] = !!v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) e.append(c instanceof Node ? c : String(c));
+  if (value !== undefined) e.value = value;
+  return e;
+}
+const opts = (list, cur) => list.map(x => Array.isArray(x) ? el('option', { value: x[0], selected: x[0] === cur }, x[1]) : el('option', { value: x, selected: x === cur }, x));
+const fmt = ts => ts ? new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(ts)) : '';
+const nameOf = uid => uid ? (S.members.get(uid)?.display_name || (uid === S.user?.id ? S.name : 'Former member')) : '—';
+const league = () => S.leagues.find(l => l.id === S.league);
+const access = () => league()?.access;
+const isAdmin = () => access() === 'admin';
+const isStaff = () => access() === 'admin' || access() === 'staff';
+const titleName = id => S.titles[id]?.name || String(id || '').toUpperCase();
+const ranksOf = id => S.titles[id]?.ranks || RANKS;
+const seasonName = (s, checkTitle) => (s.title_id && s.title_id !== checkTitle ? String(s.title_id).toUpperCase() + ' ' : '') + (s.label || '(unlabelled)');
+const tone = d => d === 'Ineligible' ? 'bad' : d === 'Manual review' ? 'warn' : 'good';
+const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } } };
+let toastTimer;
+function toast(msg, err) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = ''; }, err ? 7000 : 3500);
+}
+async function busy(btn, fn) {
+  btn.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message || String(e), true); } finally { btn.disabled = false; }
+}
+function must({ data, error }) { if (error) throw new Error(error.message); return data; }
+const card = (title, ...kids) => el('section', { class: 'card' }, title ? el('h2', { style: 'margin-top:0' }, title) : null, ...kids);
+
+async function api(action, body) {
+  const { data, error } = await sb.functions.invoke('api', { body: { action, ...body } });
+  if (error) {
+    let msg = error.message;
+    try { const j = await error.context.json(); if (j && j.error) msg = j.error; } catch { /* keep generic */ }
+    throw new Error(msg);
+  }
+  return data;
+}
+
+// ---------- sign-in & access ----------
+function signIn() {
+  return sb.auth.signInWithOAuth({ provider: 'discord', options: { scopes: 'identify email guilds.members.read', redirectTo: location.origin + location.pathname } });
+}
+async function signOut() { await sb.auth.signOut(); location.hash = ''; location.reload(); }
+
+async function boot() {
+  if (!configured) return renderMessage('Almost there', 'Add your Supabase address and key to config.js, then reload. The setup guide shows where to find them.');
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return renderSignedOut();
+  S.user = session.user;
+  if (session.provider_token) {
+    const key = 'rv-sync-' + session.user.id;
+    if (Date.now() - Number(store.get(key) || 0) > 30 * 60 * 1000) {
+      try { const r = await api('sync', { provider_token: session.provider_token }); S.name = r.name; store.set(key, String(Date.now())); }
+      catch (e) { toast(e.message, true); }
+    }
+  }
+  await loadLeagues();
+  if (!S.leagues.length) return renderNoAccess();
+  window.addEventListener('hashchange', onHash);
+  route();
+}
+
+async function loadLeagues() {
+  const [lgs, mine, titles, me] = await Promise.all([
+    sb.from('leagues').select('id,name,settings,current_title').order('name'),
+    sb.from('league_members').select('league_id,access,display_name').eq('user_id', S.user.id),
+    sb.from('titles').select('id,name,ranks,sort').order('sort'),
+    sb.rpc('my_player'),
+  ]);
+  const rows = mine.data || [];
+  S.titles = Object.fromEntries((titles.data || []).map(t => [t.id, t]));
+  S.leagues = (lgs.data || []).map(l => ({ ...l, access: rows.find(m => m.league_id === l.id)?.access || 'player' }));
+  S.name = S.name || rows[0]?.display_name || S.user.user_metadata?.full_name || 'You';
+  S.me = (me.data || [])[0] || null;
+  const saved = store.get('rv-league');
+  S.league = S.leagues.some(l => l.id === saved) ? saved : S.leagues[0]?.id;
+  await loadMembers();
+}
+async function loadMembers() {
+  const { data } = await sb.from('league_members').select('user_id,display_name,access').eq('league_id', S.league);
+  S.members = new Map((data || []).map(m => [m.user_id, m]));
+}
+async function switchLeague(id) {
+  if (id === S.league) return;
+  S.league = id; store.set('rv-league', id);
+  await loadMembers();
+}
+
+function renderMessage(title, text, ...extra) {
+  bar.replaceChildren();
+  app.replaceChildren(el('section', { class: 'hero card' }, el('h1', {}, title), el('p', {}, text), ...extra));
+}
+function renderSignedOut() {
+  renderMessage('Sign in', 'Players: sign in to submit your rank history for division placement. Staff: sign in with the account that has your league role. RankVerify reads your roles in each league server; it never posts as you.',
+    el('button', { class: 'big discord', onclick: signIn }, 'Sign in with Discord'));
+}
+function renderNoAccess() {
+  renderMessage('No league access', 'You need to be a member of a connected league’s Discord server (with the right role, if the league requires one). Access also needs refreshing every 24 hours.',
+    el('div', { class: 'actions', style: 'justify-content:center' },
+      el('button', { class: 'discord', onclick: signIn }, 'Refresh with Discord'),
+      el('button', { class: 'ghost', onclick: signOut }, 'Sign out')));
+}
+
+// ---------- shell ----------
+function renderBar() {
+  const pick = S.leagues.length > 1
+    ? el('select', { 'aria-label': 'League', value: S.league, onchange: async e => { if (!confirmLeave()) { e.target.value = S.league; return; } await switchLeague(e.target.value); S.dirty = false; location.hash = ''; route(); } },
+        S.leagues.map(l => el('option', { value: l.id }, l.name)))
+    : el('strong', {}, league()?.name || '');
+  const role = { admin: 'Admin', staff: 'Staff', player: 'Player' }[access()] || '';
+  bar.replaceChildren(pick, el('span', { class: 'muted small' }, `${S.name} · ${role}`),
+    el('button', { class: 'ghost', onclick: signOut }, 'Sign out'));
+}
+function tabs(on) {
+  let t;
+  if (!isStaff()) t = [['mine', 'My submissions'], ['submit', 'New submission'], ['profile', 'My profile']];
+  else {
+    t = [['checks', 'Checks'], ['new', 'New check'], ['players', 'Players']];
+    if (isAdmin()) t.push(['queue', 'Sign-off queue'], ['log', 'Activity log'], ['policy', 'Policy']);
+  }
+  return el('nav', { class: 'tabs', 'aria-label': 'Sections' }, t.map(([k, label]) =>
+    el('a', { href: '#' + k, class: k === on ? 'on' : '' }, label, k === 'queue' && S.queue ? el('span', { class: 'count' }, S.queue) : null)));
+}
+function page(on, ...kids) { app.replaceChildren(tabs(on), ...kids.flat().filter(k => k != null && k !== false)); }
+
+function confirmLeave() { return !S.dirty || confirm('Discard unsaved changes?'); }
+function onHash() {
+  if (S.dirty && !confirmLeave()) { history.replaceState(null, '', S.hash); return; }
+  S.dirty = false; route();
+}
+async function route() {
+  S.hash = location.hash;
+  const h = location.hash.slice(1);
+  renderBar();
+  window.scrollTo(0, 0);
+  try {
+    if (!isStaff()) {
+      if (h === 'profile' || !S.me) return viewProfile();
+      if (h.startsWith('check-')) return await playerCheck(h.slice(6));
+      if (h === 'submit') return viewPlayerNew();
+      return await viewMine();
+    }
+    if (isAdmin()) {
+      const { count } = await sb.from('checks').select('id', { count: 'exact', head: true }).eq('league_id', S.league).eq('status', 'needs_signoff');
+      S.queue = count || 0;
+    }
+    if (h.startsWith('check-')) return await viewCheck(h.slice(6));
+    if (h.startsWith('player-')) return await viewPlayer(h.slice(7));
+    if (h === 'new') return viewEditor(null, [], 'staff');
+    if (h === 'players') return viewPlayers();
+    if (isAdmin() && h === 'queue') return await viewQueue();
+    if (isAdmin() && h === 'log') return await viewLog();
+    if (isAdmin() && h === 'policy') return viewPolicy();
+    return await viewList();
+  } catch (e) { toast(e.message || String(e), true); }
+}
+
+// ---------- assessment panel ----------
+function assessmentPanel(r, g, title, sub) {
+  const m = [['Verified counted peak', r.peak], ['Counted matches', r.totals.w + r.totals.l], ['Win rate', r.totals.rate],
+    ['Qualifying seasons', g === 'A' ? 'N/A' : `${r.qual} / ${r.minS ?? '—'}`]];
+  return el('div', {},
+    el('p', { class: 'small muted' }, title),
+    el('p', { class: 'verdict ' + tone(r.decision) }, `${r.decision} — Group ${g}`),
+    sub ? el('p', { class: 'small muted' }, sub) : null,
+    el('div', { class: 'metrics' }, m.map(([k, v]) => el('div', {}, el('small', {}, k), el('div', { class: 'metric' }, v)))),
+    el('h3', {}, 'Findings'),
+    el('ul', { class: 'flags' }, r.flags.length ? r.flags.map(f => el('li', {}, f)) : el('li', { class: 'muted' }, 'No flags.')),
+    el('h3', {}, 'All divisions'),
+    el('div', { class: 'divs' }, ['C', 'B', 'A'].map(x => el('div', { class: x === g ? 'req' : '' },
+      el('span', {}, 'Group ' + x + (x === g ? ' (requested)' : '')), el('strong', { class: tone(r.divisions[x].decision) }, r.divisions[x].decision)))));
+}
+
+// ---------- staff lists ----------
+function resultOf(c) {
+  if (c.final_decision) return [c.final_decision, c.final_decision === 'Eligible' ? 'good' : 'bad'];
+  if (c.assessment) return [c.assessment.decision, tone(c.assessment.decision)];
+  return ['Not screened', 'muted'];
+}
+function checkRow(c) {
+  const [result, cls] = resultOf(c);
+  return el('a', { class: 'row', href: '#check-' + c.id },
+    el('div', {}, el('strong', {}, c.player_tag), el('div', { class: 'small muted' },
+      `${String(c.title_id).toUpperCase()} · Group ${c.requested_group} · ${c.source === 'player' ? 'player submission' : nameOf(c.submitted_by || c.created_by)}`)),
+    el('span', { class: 'badge ' + c.status }, STATUS[c.status]),
+    el('span', { class: 'hide-sm ' + cls }, result),
+    el('span', { class: 'small muted hide-sm' }, fmt(c.updated_at)));
+}
+const CHECK_COLS = 'id,player_tag,player_id,title_id,source,requested_group,status,assessment,final_decision,updated_at,created_by,submitted_by';
+async function fetchChecks({ status, q, title, limit = 100, hideDrafting = false }) {
+  let query = sb.from('checks').select(CHECK_COLS).eq('league_id', S.league).order('updated_at', { ascending: false }).limit(limit);
+  if (status) query = query.eq('status', status);
+  else if (hideDrafting) query = query.neq('status', 'player_draft');
+  if (title) query = query.eq('title_id', title);
+  if (q) query = query.ilike('player_tag', '%' + q.replace(/[\\%_]/g, m => '\\' + m) + '%');
+  return must(await query) || [];
+}
+const listOr = (rows, empty) => el('div', { class: 'list' }, rows.length ? rows.map(checkRow) : el('p', { class: 'muted' }, empty));
+
+async function viewList() {
+  const list = el('div');
+  const waiting = el('div');
+  const status = el('select', { 'aria-label': 'Status' }, el('option', { value: '' }, 'All statuses'), Object.entries(STATUS).map(([k, v]) => el('option', { value: k }, v)));
+  const cur = league()?.current_title;
+  const title = el('select', { 'aria-label': 'Title', value: cur }, el('option', { value: '' }, 'All titles'), Object.values(S.titles).map(t => el('option', { value: t.id }, t.name)));
+  const search = el('input', { type: 'search', placeholder: 'Search player ID', 'aria-label': 'Search player ID' });
+  let timer;
+  const load = async () => {
+    const [rows, wait] = await Promise.all([
+      fetchChecks({ status: status.value, q: search.value.trim(), title: title.value, hideDrafting: true }),
+      status.value || search.value ? Promise.resolve([]) : fetchChecks({ status: 'awaiting_staff', title: title.value }),
+    ]);
+    waiting.replaceChildren(...(wait.length ? [el('h2', {}, `Waiting for staff (${wait.length})`), listOr(wait, ''), el('h2', {}, 'All checks')] : []));
+    list.replaceChildren(listOr(rows, search.value || status.value ? 'No checks match.' : 'No checks yet.'));
+  };
+  const reload = () => load().catch(e => toast(e.message, true));
+  status.onchange = reload; title.onchange = reload;
+  search.oninput = () => { clearTimeout(timer); timer = setTimeout(reload, 300); };
+  page('checks', el('h1', {}, (league()?.name || '') + ' checks'),
+    el('p', { class: 'muted small' }, `Current title: ${titleName(cur)}`),
+    el('div', { class: 'grid', style: 'margin:12px 0' }, search, status, title), waiting, list);
+  await load();
+}
+
+async function viewQueue() {
+  const [needs, passes] = await Promise.all([fetchChecks({ status: 'needs_signoff' }), fetchChecks({ status: 'passed', limit: 25 })]);
+  page('queue', el('h1', {}, 'Sign-off queue'),
+    el('p', { class: 'muted' }, 'Checks with flags or an Ineligible result wait here for an admin decision.'),
+    listOr(needs, 'Nothing waiting. Nice.'),
+    el('h2', {}, 'Recent passes to spot-check'),
+    el('p', { class: 'muted small' }, 'These passed screening automatically. Open a few each week and confirm or overturn them.'),
+    listOr(passes, 'No passes yet.'));
+}
+
+// ---------- players (staff) ----------
+function viewPlayers() {
+  const list = el('div', { class: 'list' });
+  const search = el('input', { type: 'search', placeholder: 'Search any Activision ID they have used', 'aria-label': 'Search players' });
+  let timer;
+  const load = async () => {
+    const q = search.value.trim();
+    if (q.length < 2) { list.replaceChildren(el('p', { class: 'muted' }, 'Type at least 2 characters. Old IDs find the same player.')); return; }
+    const rows = must(await sb.from('player_ids').select('activision_id,player_id').ilike('activision_id', '%' + q.replace(/[\\%_]/g, m => '\\' + m) + '%').limit(50)) || [];
+    const seen = new Map(); for (const r of rows) if (!seen.has(r.player_id)) seen.set(r.player_id, r.activision_id);
+    list.replaceChildren(...(seen.size ? [...seen].map(([pid, idv]) => el('a', { class: 'row', href: '#player-' + pid }, el('strong', {}, idv), el('span', { class: 'small muted' }, 'View profile'))) : [el('p', { class: 'muted' }, 'No players found in this league.')]));
+  };
+  search.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load().catch(e => toast(e.message, true)), 300); };
+  page('players', el('h1', {}, 'Players'), el('div', { style: 'margin:12px 0' }, search), list);
+  load();
+}
+
+async function viewPlayer(pid) {
+  if (!/^[0-9a-f-]{36}$/i.test(pid)) return viewPlayers();
+  const [p, ids, checks] = await Promise.all([
+    sb.from('players').select('*').eq('id', pid).maybeSingle(),
+    sb.from('player_ids').select('activision_id,added_at').eq('player_id', pid).order('added_at'),
+    sb.from('checks').select(CHECK_COLS + ',decided_at,assessment').eq('player_id', pid).eq('league_id', S.league).order('created_at', { ascending: false }),
+  ]);
+  const pl = must(p);
+  if (!pl) return page('players', el('p', { class: 'muted' }, 'Player not found in this league.'));
+  const rows = must(checks) || [];
+  const byTitle = new Map();
+  for (const c of rows) { if (!byTitle.has(c.title_id)) byTitle.set(c.title_id, []); byTitle.get(c.title_id).push(c); }
+  const titlesSorted = [...byTitle.keys()].sort((a, b) => (S.titles[b]?.sort ?? 0) - (S.titles[a]?.sort ?? 0));
+
+  let adminTools = null;
+  if (isAdmin()) {
+    const alias = el('input', { placeholder: 'Another Activision ID they use', maxlength: 64 });
+    const addBtn = el('button', { class: 'ghost' }, 'Add ID to this player');
+    addBtn.onclick = () => busy(addBtn, async () => { must(await sb.rpc('admin_add_alias', { p_league: S.league, p_player: pid, p_activision: alias.value })); toast('ID added.'); route(); });
+    const other = el('input', { placeholder: 'Activision ID of the duplicate record', maxlength: 64 });
+    const mergeBtn = el('button', { class: 'danger' }, 'Merge into this player');
+    mergeBtn.onclick = () => busy(mergeBtn, async () => {
+      const found = (must(await sb.rpc('lookup_player', { p_league: S.league, p_activision: other.value })) || [])[0];
+      if (!found) throw new Error('No player with that ID in this league.');
+      if (found.player_id === pid) throw new Error('That ID already belongs to this player.');
+      if (!confirm(`Merge ${found.activision_id} (${found.checks} checks) into ${pl.activision_id}? This can’t be undone from the site.`)) return;
+      must(await sb.rpc('admin_merge', { p_league: S.league, p_keep: pid, p_drop: found.player_id })); toast('Records merged.'); route();
+    });
+    adminTools = card('Identity tools',
+      el('p', { class: 'muted small' }, 'Use these when a player changes their Activision ID or ended up with two records. Both are logged.'),
+      el('div', { class: 'grid' }, el('label', {}, 'Add an ID', alias), el('label', {}, 'Merge a duplicate', other)),
+      el('div', { class: 'actions' }, addBtn, mergeBtn));
+  }
+
+  page('players',
+    el('h1', {}, pl.activision_id),
+    el('p', { class: 'muted small' }, pl.user_id ? `Player account linked${S.members.get(pl.user_id) ? ' · Discord: ' + nameOf(pl.user_id) : ''}` : 'No player account linked (record created by staff)'),
+    el('div', { class: 'layout' },
+      el('div', { class: 'col' },
+        titlesSorted.length ? titlesSorted.map(t => card(titleName(t), el('div', { class: 'list' }, byTitle.get(t).map(checkRow)))) : card(null, el('p', { class: 'muted' }, 'No checks in this league yet.')),
+        adminTools),
+      el('aside', { class: 'card' },
+        el('h3', {}, 'Activision IDs used'),
+        el('ul', { class: 'timeline' }, (must(ids) || []).map(i => el('li', {}, el('strong', {}, i.activision_id), el('time', {}, 'First seen ' + fmt(i.added_at))))),
+        el('div', { class: 'actions' }, el('a', { class: 'btn', href: '#new', onclick: () => store.set('rv-new-player', pl.activision_id) }, 'New check for this player')))));
+}
+
+// ---------- shared check editor ----------
+function blankRow(title) { return { title_id: title, label: '', peak_rank: 'Unknown', wins: null, losses: null, evidence_url: '', verified: false }; }
+
+// mode: 'staff' | 'player'
+function viewEditor(check, seasons, mode) {
+  const staff = mode === 'staff';
+  const settings = { ...DEFAULT_SETTINGS, ...(league()?.settings || {}) };
+  const checkTitle = check?.title_id || league()?.current_title;
+  const m = {
+    id: check?.id || null, league_id: check?.league_id || S.league, player_tag: check?.player_tag || (staff ? (store.get('rv-new-player') || '') : S.me?.activision_id || ''),
+    requested_group: check?.requested_group || 'C', notes: check?.notes || '',
+    rows: seasons.length ? seasons.map(s => ({ ...s, evidence_url: s.evidence_url || '', _orig: JSON.stringify([s.title_id, s.label, s.peak_rank, s.wins, s.losses, s.evidence_url || '']) }))
+      : [blankRow(checkTitle), blankRow(checkTitle)],
+    removed: [],
+  };
+  store.set('rv-new-player', '');
+  const dirty = () => { S.dirty = true; };
+  const preview = el('div');
+  const seasonBox = el('div');
+  const dupNote = el('p', { class: 'small' });
+  const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, verified: r.verified });
+  const refresh = () => {
+    for (const r of m.rows) if (r._badge) {
+      const p = seasonPolicy({ title: r.title_id, label: r.label }, settings, checkTitle);
+      r._badge.textContent = p; r._badge.className = 'badge' + (p !== 'Count' ? ' rev' : '');
+    }
+    if (!staff) return;
+    const input = { player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, seasons: m.rows.map(toInput) };
+    const a = assess(input, m.requested_group);
+    preview.replaceChildren(assessmentPanel({ ...a, minS: settings.minS, totals: totals(input), divisions: assessAll(input) }, m.requested_group,
+      'Live preview', 'The official screening runs when you submit.'));
+  };
+  const intOrNull = v => v === '' ? null : Number(v);
+  const titleOpts = Object.values(S.titles).sort((a, b) => b.sort - a.sort).map(t => [t.id, t.id.toUpperCase()]);
+  const drawSeasons = () => {
+    seasonBox.replaceChildren(...m.rows.map((r, i) => {
+      r._badge = el('span', { class: 'badge' });
+      const note = el('span');
+      const setStamp = () => {
+        const changed = r._orig !== JSON.stringify([r.title_id, r.label, r.peak_rank, r.wins, r.losses, r.evidence_url]);
+        note.textContent = r.verified_by && r.verified && !changed ? `Verified by ${staff ? nameOf(r.verified_by) : 'staff'} · ${fmt(r.verified_at)}`
+          : r.verified ? (staff ? 'Will be stamped as verified by you when saved' : 'Changing this season clears its verification')
+          : staff ? 'Not verified' : 'Staff will verify this';
+        note.className = r.verified || !staff ? 'muted' : 'warn';
+      };
+      setStamp();
+      const on = (k, f = v => v) => e => { r[k] = f(e.target.type === 'checkbox' ? e.target.checked : e.target.value); dirty(); setStamp(); refresh(); };
+      return el('div', { class: 'season' },
+        el('label', {}, 'Title & season', el('div', { style: 'display:flex;gap:6px;margin-top:4px' },
+          el('select', { 'aria-label': 'Title', style: 'width:auto;flex:none', value: r.title_id, onchange: e => { r.title_id = e.target.value; if (!ranksOf(r.title_id).includes(r.peak_rank)) r.peak_rank = 'Unknown'; dirty(); drawSeasons(); } }, opts(titleOpts, r.title_id)),
+          el('input', { value: r.label, maxlength: 32, placeholder: 'S1', 'aria-label': 'Season', oninput: on('label') }))),
+        el('label', { class: 'rk' }, 'Peak rank', el('select', { value: r.peak_rank, onchange: on('peak_rank') }, opts(ranksOf(r.title_id), r.peak_rank))),
+        el('label', {}, 'Wins', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.wins ?? '', oninput: on('wins', intOrNull) })),
+        el('label', {}, 'Losses', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.losses ?? '', oninput: on('losses', intOrNull) })),
+        el('button', { class: 'rm', 'aria-label': 'Remove season ' + (i + 1), onclick: () => { if (r.id) m.removed.push(r.id); m.rows.splice(i, 1); dirty(); drawSeasons(); } }, '×'),
+        el('label', { class: 'wide' }, 'Proof link (Twitch clip, YouTube, Discord message)',
+          el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: on('evidence_url', v => v.trim()) })),
+        staff ? el('label', { class: 'vcell' }, el('input', { type: 'checkbox', checked: r.verified, onchange: on('verified') }), 'Verified') : el('span'),
+        el('div', { class: 'stamp' }, r._badge, ' ', note));
+    }));
+    refresh();
+  };
+
+  async function save() {
+    m.player_tag = m.player_tag.trim();
+    if (staff && !m.player_tag) throw new Error('Add the player’s Activision ID first.');
+    for (const r of m.rows) {
+      if (r.evidence_url && !/^https:\/\/\S+$/i.test(r.evidence_url)) throw new Error(`Proof link for ${r.label || 'a season'} must start with https://`);
+      for (const k of ['wins', 'losses']) if (r[k] != null && !(Number.isInteger(r[k]) && r[k] >= 0)) throw new Error(`${k} for ${r.label || 'a season'} must be a whole number.`);
+    }
+    if (staff) {
+      if (!m.id) {
+        const pid = must(await sb.rpc('staff_player', { p_league: S.league, p_activision: m.player_tag }));
+        m.id = must(await sb.from('checks').insert({ league_id: S.league, title_id: checkTitle, player_id: pid, requested_group: m.requested_group, notes: m.notes }).select('id').single()).id;
+      } else must(await sb.from('checks').update({ requested_group: m.requested_group, notes: m.notes }).eq('id', m.id));
+    } else {
+      must(await sb.rpc('player_set_group', { p_check: m.id, p_group: m.requested_group }));
+    }
+    if (m.removed.length) { must(await sb.from('check_seasons').delete().in('id', m.removed)); m.removed = []; }
+    for (const [i, r] of m.rows.entries()) {
+      const p = { position: i, title_id: r.title_id, label: r.label.trim(), peak_rank: r.peak_rank, wins: r.wins, losses: r.losses, evidence_url: r.evidence_url || null, verified: staff ? r.verified : !!r.verified };
+      if (r.id) must(await sb.from('check_seasons').update(p).eq('id', r.id));
+      else r.id = must(await sb.from('check_seasons').insert({ check_id: m.id, ...p }).select('id').single()).id;
+    }
+    S.dirty = false;
+    return m.id;
+  }
+  const reopenAt = id => { if (location.hash === '#check-' + id) route(); else location.hash = '#check-' + id; };
+
+  const saveBtn = el('button', { class: 'ghost' }, 'Save draft');
+  saveBtn.onclick = () => busy(saveBtn, async () => { const id = await save(); toast('Saved.'); reopenAt(id); });
+  const actions = [];
+  if (staff) {
+    const submitBtn = el('button', {}, 'Submit for screening');
+    submitBtn.onclick = () => busy(submitBtn, async () => {
+      if (!confirm('Submit this check? Seasons lock until an admin reopens it.')) return;
+      const id = await save();
+      const r = await api('submit', { check_id: id });
+      toast(r.check.status === 'passed' ? 'Submitted: passed screening.' : 'Submitted: sent to admin sign-off.');
+      reopenAt(id);
+    });
+    actions.push(submitBtn, saveBtn);
+    if (check?.status === 'awaiting_staff' && check.source === 'player') {
+      const msg = el('textarea', { maxlength: 500, placeholder: 'What the player needs to fix (they will see this)' });
+      const back = el('button', { class: 'ghost' }, 'Send back to player');
+      back.onclick = () => busy(back, async () => {
+        if (!msg.value.trim()) throw new Error('Tell the player what to fix.');
+        await save(); await api('return', { check_id: m.id, message: msg.value }); toast('Sent back to the player.'); location.hash = '#checks';
+      });
+      actions.push(el('div', { style: 'flex-basis:100%' }, el('label', {}, 'Message to player', msg)), back);
+    }
+    if (m.id && check?.source === 'staff') {
+      const delBtn = el('button', { class: 'danger' }, 'Delete draft');
+      delBtn.onclick = () => busy(delBtn, async () => {
+        if (!confirm('Delete this draft and its seasons?')) return;
+        must(await sb.from('checks').delete().eq('id', m.id)); S.dirty = false; toast('Draft deleted.'); location.hash = '#checks';
+      });
+      actions.push(delBtn);
+    }
+  } else {
+    const sendBtn = el('button', {}, 'Send to staff');
+    sendBtn.onclick = () => busy(sendBtn, async () => {
+      if (!m.rows.length) throw new Error('Add at least one season.');
+      if (!confirm('Send to staff? You can’t edit it after this unless staff send it back.')) return;
+      const id = await save(); await api('player_send', { check_id: id }); toast('Sent to staff.'); reopenAt(id);
+    });
+    const delBtn = el('button', { class: 'danger' }, 'Delete');
+    delBtn.onclick = () => busy(delBtn, async () => {
+      if (!confirm('Delete this submission?')) return;
+      must(await sb.rpc('player_delete_check', { p_check: m.id })); S.dirty = false; toast('Deleted.'); location.hash = '#mine';
+    });
+    actions.push(sendBtn, saveBtn, delBtn);
+  }
+
+  const banner = check?.player_message && (check.status === 'player_draft' || (staff && check.status === 'awaiting_staff'))
+    ? el('p', { class: 'warn' }, (staff ? 'Last message to player: ' : 'Staff asked for changes: '), check.player_message)
+    : check?.decision_note && check.status === 'draft' ? el('p', { class: 'warn small' }, `Reopened by an admin: ${check.decision_note}`) : null;
+
+  const playerField = staff && !m.id
+    ? el('label', {}, 'Player / Activision ID', el('input', { value: m.player_tag, maxlength: 64, placeholder: 'Player#1234567', autocomplete: 'off',
+        oninput: e => { m.player_tag = e.target.value; dirty(); refresh(); },
+        onchange: async e => {
+          const found = (must(await sb.rpc('lookup_player', { p_league: S.league, p_activision: e.target.value })) || [])[0];
+          dupNote.replaceChildren(...(found ? [`Known player: ${found.activision_id} has ${found.checks} check${found.checks === 1 ? '' : 's'} here. `, el('a', { href: '#player-' + found.player_id }, 'View profile')] : []));
+        } }), dupNote)
+    : el('div', {}, el('small', { class: 'muted' }, staff ? 'Player' : 'Submitting as'), el('div', { class: 'metric' }, m.player_tag),
+        staff && check?.player_id ? el('a', { class: 'small', href: '#player-' + check.player_id }, 'View player profile') : null);
+
+  const help = staff ? null : card('Before you send',
+    el('ul', { class: 'flags' },
+      el('li', {}, `List every ranked season you played in ${titleName(checkTitle)}, plus earlier titles if the league asks for them.`),
+      el('li', {}, 'Enter your highest rank reached that season (peak), not where you ended.'),
+      el('li', {}, 'For each season, upload a screenshot of your rank and record with your Activision ID visible, or paste a Twitch clip / YouTube link.'),
+      el('li', {}, 'Staff check everything against the proof. Missing or unclear proof slows your placement.')));
+
+  page(staff ? (m.id ? 'checks' : 'new') : 'mine',
+    el('h1', {}, staff ? (m.id ? (check.source === 'player' ? 'Player submission' : 'Draft check') : 'New check') : 'Your submission'),
+    el('p', { class: 'muted small' }, `${league()?.name} · ${titleName(checkTitle)}`, m.id ? ` · started ${fmt(check.created_at)}` : '', staff && check?.status ? ' · ' + STATUS[check.status] : ''),
+    banner,
+    el('div', { class: staff ? 'layout' : '' },
+      el('div', { class: 'col' },
+        card(null,
+          el('div', { class: 'grid' }, playerField,
+            el('label', {}, 'Requested division', el('select', { value: m.requested_group, onchange: e => { m.requested_group = e.target.value; dirty(); refresh(); } }, opts(['A', 'B', 'C'], m.requested_group)))),
+          staff ? el('label', { style: 'margin-top:12px' }, 'Staff notes (players never see these)', el('textarea', { maxlength: 2000, value: m.notes, oninput: e => { m.notes = e.target.value; dirty(); } })) : null),
+        help,
+        card('Seasons',
+          staff ? el('p', { class: 'muted small' }, `Tick Verified only after checking the proof yourself; your name is stamped on it. Counting: ${(settings.countTitles?.length ? settings.countTitles : [checkTitle]).map(t => t.toUpperCase()).join(', ')}. Review-only: ${(settings.reviewOnly || []).join(', ') || 'none'}.`) : null,
+          seasonBox,
+          el('div', { class: 'actions' }, el('button', { class: 'ghost', onclick: () => { m.rows.push(blankRow(checkTitle)); dirty(); drawSeasons(); } }, 'Add season'))),
+        card('Screenshots & video',
+          m.id ? filesBlock({ id: m.id, league_id: m.league_id }, true) : el('p', { class: 'muted' }, 'Save first, then attach screenshots or phone recordings.')),
+        el('div', { class: 'actions' }, actions)),
+      staff ? el('aside', { class: 'card' }, preview) : null));
+  drawSeasons();
+}
+
+// ---------- evidence files ----------
+function filesBlock(c, editable) {
+  const box = el('div'), grid = el('div', { class: 'files' }), prefix = `${c.league_id}/${c.id}`;
+  const load = async () => {
+    const files = (must(await sb.storage.from('evidence').list(prefix, { limit: 100, sortBy: { column: 'created_at', order: 'asc' } })) || []).filter(f => f.id);
+    if (!files.length) { grid.replaceChildren(el('p', { class: 'muted small' }, 'No files attached.')); return; }
+    const urls = must(await sb.storage.from('evidence').createSignedUrls(files.map(f => `${prefix}/${f.name}`), 3600)) || [];
+    grid.replaceChildren(...files.map((f, i) => {
+      const url = urls[i]?.signedUrl, img = /\.(png|jpe?g|webp|gif)$/i.test(f.name);
+      const shown = f.name.replace(/^\d+-/, '');
+      return el('div', { class: 'file' },
+        el('a', { href: url || '#', target: '_blank', rel: 'noopener' }, img && url ? el('img', { src: url, alt: shown, loading: 'lazy' }) : el('div', { class: 'ph' }, /\.(mp4|mov|webm)$/i.test(f.name) ? '▶ Video' : 'File')),
+        el('div', { class: 'meta' }, el('span', { title: shown }, shown),
+          editable ? el('button', { class: 'ghost', 'aria-label': 'Delete ' + shown, onclick: async () => {
+            if (!confirm('Delete ' + shown + '?')) return;
+            try { must(await sb.storage.from('evidence').remove([`${prefix}/${f.name}`])); await load(); } catch (e) { toast(e.message, true); }
+          } }, 'Delete') : null));
+    }));
+  };
+  if (editable) {
+    const input = el('input', { type: 'file', accept: 'image/*,video/*', multiple: true, class: 'vh', id: 'up-' + c.id });
+    const label = el('label', { for: 'up-' + c.id, class: 'btn ghost', style: 'display:inline-flex' }, 'Add screenshots or video');
+    const status = el('span', { class: 'small muted' });
+    input.onchange = async () => {
+      const list = [...input.files]; input.value = '';
+      for (const [i, f] of list.entries()) {
+        if (f.size > MAX_FILE) { toast(`${f.name} is over 50 MB. Trim the video or share a link instead.`, true); continue; }
+        status.textContent = `Uploading ${i + 1} of ${list.length}…`;
+        const safe = f.name.replace(/[^\w.-]+/g, '_').slice(-80) || 'file';
+        const { error } = await sb.storage.from('evidence').upload(`${prefix}/${Date.now()}-${safe}`, f, { contentType: f.type || undefined, upsert: false });
+        if (error) toast(`${f.name}: ${error.message}`, true);
+      }
+      status.textContent = '';
+      await load().catch(e => toast(e.message, true));
+    };
+    box.append(el('div', { class: 'actions', style: 'margin-top:0;align-items:center' }, input, label, status));
+  }
+  box.append(grid);
+  load().catch(e => grid.replaceChildren(el('p', { class: 'bad small' }, e.message)));
+  return box;
+}
+
+// ---------- staff check view ----------
+async function viewCheck(id) {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return viewList();
+  const c = must(await sb.from('checks').select('*').eq('id', id).maybeSingle());
+  if (!c) return page('checks', el('p', { class: 'muted' }, 'Check not found, or you don’t have access to its league.'));
+  if (c.league_id !== S.league && S.leagues.some(l => l.id === c.league_id)) { await switchLeague(c.league_id); renderBar(); }
+  const seasons = must(await sb.from('check_seasons').select('*').eq('check_id', id).order('position')) || [];
+  if (c.status === 'draft' || c.status === 'awaiting_staff') return viewEditor(c, seasons, 'staff');
+  return viewDetail(c, seasons);
+}
+
+function seasonTable(seasons, settings, checkTitle, staffView) {
+  return el('div', { class: 'scroll' }, el('table', {},
+    el('thead', {}, el('tr', {}, ['Season', 'Policy', 'Peak', 'W–L', 'Proof', 'Verified'].map(h => el('th', {}, h)))),
+    el('tbody', {}, seasons.map(s => {
+      const pol = seasonPolicy({ title: s.title_id, label: s.label }, settings, checkTitle);
+      return el('tr', {},
+        el('td', {}, seasonName(s, checkTitle)),
+        el('td', {}, el('span', { class: 'badge' + (pol !== 'Count' ? ' rev' : '') }, pol)),
+        el('td', {}, s.peak_rank),
+        el('td', {}, `${s.wins ?? '?'}–${s.losses ?? '?'}`),
+        el('td', {}, s.evidence_url ? el('a', { href: s.evidence_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : el('span', { class: 'muted' }, 'None')),
+        el('td', {}, s.verified ? (staffView ? el('span', {}, nameOf(s.verified_by), el('br'), el('span', { class: 'small muted' }, fmt(s.verified_at))) : '✓') : el('span', { class: 'warn' }, 'No')));
+    }))));
+}
+
+async function viewDetail(c, seasons) {
+  const a = c.assessment;
+  const settings = { ...DEFAULT_SETTINGS, ...(a?.settings || {}) };
+  const overrode = a && ((a.decision === 'Ineligible' && c.final_decision === 'Eligible') || (a.decision === 'Preliminary pass' && c.final_decision === 'Ineligible'));
+  const verdict = c.status === 'final'
+    ? card(null,
+        el('p', { class: 'small muted' }, 'Admin decision'),
+        el('p', { class: 'verdict ' + (c.final_decision === 'Eligible' ? 'good' : 'bad') }, `${c.final_decision} — Group ${c.requested_group}`),
+        el('p', { class: 'small muted' }, `Signed off by ${nameOf(c.decided_by)} · ${fmt(c.decided_at)}`),
+        overrode ? el('p', { class: 'warn small' }, `Overrode the screening result (${a.decision}).`) : null,
+        c.decision_note ? el('p', {}, 'Internal note: “', c.decision_note, '”') : null,
+        c.player_message ? el('p', { class: 'small muted' }, 'Message to player: “', c.player_message, '”') : null)
+    : null;
+
+  let actions = null;
+  if (isAdmin()) {
+    const note = el('textarea', { maxlength: 500, placeholder: 'Internal reason (log and Discord post; players don’t see it)' });
+    const msg = el('textarea', { maxlength: 500, placeholder: c.source === 'player' ? 'Optional message the player will see' : 'Optional' });
+    const go = (btn, action, extra) => busy(btn, async () => {
+      if (action === 'reopen' && !note.value.trim()) throw new Error('Add a reason for reopening.');
+      await api(action, { check_id: c.id, note: note.value, message: msg.value, ...extra });
+      toast(action === 'reopen' ? 'Reopened for changes.' : 'Decision saved.'); route();
+    });
+    const yes = el('button', {}, 'Approve: Eligible'), no = el('button', { class: 'danger' }, 'Deny: Ineligible'), back = el('button', { class: 'ghost' }, 'Reopen for changes');
+    yes.onclick = () => go(yes, 'decide', { decision: 'Eligible' });
+    no.onclick = () => go(no, 'decide', { decision: 'Ineligible' });
+    back.onclick = () => go(back, 'reopen', {});
+    actions = card(c.status === 'final' ? 'Change this decision' : 'Admin sign-off',
+      el('label', {}, 'Internal note', note),
+      c.source === 'player' ? el('label', { style: 'margin-top:10px' }, 'Message to player', msg) : null,
+      el('div', { class: 'actions' }, c.status !== 'final' ? [yes, no] : null, back),
+      c.status === 'final' ? el('p', { class: 'small muted' }, 'Reopening returns it to staff as a draft so evidence can be fixed and resubmitted.') : null);
+  }
+
+  const history = card('History', el('p', { class: 'muted small' }, 'Loading…'));
+  page('checks',
+    el('h1', {}, c.player_tag),
+    el('p', {}, el('span', { class: 'badge ' + c.status }, STATUS[c.status]), ' ',
+      el('span', { class: 'muted small' }, `${titleName(c.title_id)} · Group ${c.requested_group} requested · ${c.source === 'player' ? 'player submission' : 'staff check'} · `),
+      el('a', { class: 'small', href: '#player-' + c.player_id }, 'Player profile')),
+    el('div', { class: 'layout' },
+      el('div', { class: 'col' },
+        verdict, actions,
+        card('Seasons', seasonTable(seasons, settings, c.title_id, true),
+          c.notes ? el('p', { class: 'small' }, el('strong', {}, 'Staff notes: '), c.notes) : null),
+        card('Screenshots & video', filesBlock(c, isAdmin())),
+        history),
+      el('aside', { class: 'card' }, a
+        ? assessmentPanel({ ...a, minS: settings.minS }, c.requested_group, 'Official screening', `Screened by ${nameOf(c.submitted_by)} · ${fmt(c.submitted_at)}`)
+        : el('p', { class: 'muted' }, 'No screening recorded.'))));
+
+  const items = isAdmin()
+    ? (must(await sb.from('audit_log').select('*').eq('check_id', c.id).order('at')) || []).map(x => [x.at, nameOf(x.actor), describe(x)])
+    : [[c.created_at, c.source === 'player' ? 'Player' : nameOf(c.created_by), 'started the check'], c.submitted_at && [c.submitted_at, nameOf(c.submitted_by), `screened (${a?.decision})`], c.decided_at && [c.decided_at, nameOf(c.decided_by), `signed off: ${c.final_decision}`]].filter(Boolean);
+  history.replaceChildren(el('h2', { style: 'margin-top:0' }, 'History'),
+    el('ul', { class: 'timeline' }, items.map(([at, who, what]) => el('li', {}, el('time', {}, fmt(at)), el('strong', {}, who), ' ', what))));
+}
+
+// ---------- player portal ----------
+function viewProfile() {
+  const input = el('input', { value: S.me?.activision_id || '', maxlength: 64, placeholder: 'Name#1234567', autocomplete: 'off' });
+  const btn = el('button', {}, S.me ? 'Update Activision ID' : 'Save Activision ID');
+  btn.onclick = () => busy(btn, async () => {
+    if (S.me && input.value.trim() === S.me.activision_id) return;
+    if (S.me && !confirm('Change your Activision ID? Your old ID stays on your record so your history carries over.')) return;
+    must(await sb.rpc('player_register', { p_activision: input.value }));
+    S.me = (must(await sb.rpc('my_player')) || [])[0] || null;
+    toast('Saved.'); location.hash = '#mine'; route();
+  });
+  page('profile', el('h1', {}, 'My profile'),
+    card(null,
+      el('p', { class: 'muted' }, S.me ? 'This is the Activision ID staff will check your proof against.' : 'First, add your Activision ID exactly as it appears in game (including the # and numbers). Staff check your screenshots against it.'),
+      el('label', {}, 'Activision ID', input),
+      el('div', { class: 'actions' }, btn),
+      S.me && S.me.ids?.length > 1 ? el('p', { class: 'small muted' }, 'IDs on your record: ', S.me.ids.join(', ')) : null),
+    el('p', { class: 'muted small' }, 'One record follows you across leagues’ titles and seasons. If someone else has already linked your ID, contact league staff.'));
+}
+
+async function viewMine() {
+  const rows = (must(await sb.rpc('my_checks')) || []).filter(c => c.league_id === S.league);
+  page('mine', el('h1', {}, 'My submissions'),
+    el('p', { class: 'muted small' }, `${S.me?.activision_id} · ${league()?.name} · current title ${titleName(league()?.current_title)}`),
+    el('div', { class: 'list' }, rows.length ? rows.map(c => {
+      const res = c.status === 'final' ? [c.final_decision, c.final_decision === 'Eligible' ? 'good' : 'bad'] : [PLAYER_STATUS[c.status], c.status === 'player_draft' ? 'warn' : 'muted'];
+      return el('a', { class: 'row', href: '#check-' + c.id },
+        el('div', {}, el('strong', {}, `${c.title_name} · Group ${c.requested_group}`), el('div', { class: 'small muted' }, 'Updated ' + fmt(c.updated_at))),
+        el('span', { class: res[1] }, res[0]), el('span', { class: 'hide-sm' }), el('span', { class: 'hide-sm small muted' }, c.player_message && c.status === 'player_draft' ? 'Changes requested' : ''));
+    }) : el('p', { class: 'muted' }, 'Nothing yet. Start with New submission.')));
+}
+
+function viewPlayerNew() {
+  const group = el('select', { value: 'C' }, opts([['C', 'Group C'], ['B', 'Group B'], ['A', 'Group A']], 'C'));
+  const btn = el('button', {}, 'Start submission');
+  btn.onclick = () => busy(btn, async () => {
+    const id = must(await sb.rpc('player_start_check', { p_league: S.league, p_group: group.value }));
+    location.hash = '#check-' + id;
+  });
+  page('submit', el('h1', {}, 'New submission'),
+    card(null,
+      el('p', {}, `For ${league()?.name}, ${titleName(league()?.current_title)}. Pick the division you’re applying for; staff decide where you’re eligible.`),
+      el('label', {}, 'Division', group), el('div', { class: 'actions' }, btn)));
+}
+
+async function playerCheck(id) {
+  const c = (must(await sb.rpc('my_checks')) || []).find(x => x.id === id);
+  if (!c) return page('mine', el('p', { class: 'muted' }, 'Submission not found.'));
+  const seasons = must(await sb.from('check_seasons').select('*').eq('check_id', id).order('position')) || [];
+  const full = { ...c, player_tag: S.me?.activision_id, source: 'player' };
+  if (c.status === 'player_draft') return viewEditor(full, seasons, 'player');
+  const done = c.status === 'final';
+  page('mine',
+    el('h1', {}, `${c.title_name} · Group ${c.requested_group}`),
+    card(null,
+      el('p', { class: 'small muted' }, 'Status'),
+      el('p', { class: 'verdict ' + (done ? (c.final_decision === 'Eligible' ? 'good' : 'bad') : '') },
+        done ? (c.final_decision === 'Eligible' ? `Approved for Group ${c.requested_group}` : `Not approved for Group ${c.requested_group}`) : PLAYER_STATUS[c.status]),
+      c.player_message && done ? el('p', {}, '“', c.player_message, '”') : null,
+      !done ? el('p', { class: 'muted' }, 'Staff are reviewing your proof. You’ll see the decision here.') : null),
+    card('Your seasons', seasonTable(seasons, league()?.settings, c.title_id, false)),
+    card('Your screenshots & video', filesBlock({ id: c.id, league_id: c.league_id }, false)));
+}
+
+// ---------- audit log ----------
+const LABELS = { requested_group: 'division', notes: 'notes', label: 'season', title_id: 'title', peak_rank: 'peak', wins: 'wins', losses: 'losses', evidence_url: 'proof link', verified: 'verified' };
+function changes(o, n, keys) {
+  return keys.filter(k => JSON.stringify(o?.[k]) !== JSON.stringify(n?.[k]))
+    .map(k => k === 'notes' || k === 'evidence_url' ? `${LABELS[k]} changed` : `${LABELS[k] || k}: ${o?.[k] ?? '—'} → ${n?.[k] ?? '—'}`);
+}
+function describe(x) {
+  const o = x.detail?.old, n = x.detail?.new, d = x.detail || {};
+  switch (x.action) {
+    case 'checks.insert': return n?.source === 'player' ? `started a player submission (${n?.player_tag})` : `created check for ${n?.player_tag}`;
+    case 'checks.delete': return `deleted draft for ${o?.player_tag}`;
+    case 'checks.update':
+      if (o?.status !== n?.status) {
+        if (n.status === 'final') return `signed off ${n.player_tag}: ${n.final_decision}${n.decision_note ? ` — “${n.decision_note}”` : ''}`;
+        if (n.status === 'draft') return `reopened ${n.player_tag}${n.decision_note ? ` — “${n.decision_note}”` : ''}`;
+        if (n.status === 'awaiting_staff') return `sent ${n.player_tag}'s submission to staff`;
+        if (n.status === 'player_draft') return `sent ${n.player_tag}'s submission back to the player${n.player_message ? ` — “${n.player_message}”` : ''}`;
+        return `screened ${n.player_tag}: ${n.assessment?.decision}`;
+      }
+      if (o?.player_id !== n?.player_id) return `moved ${n?.player_tag} to a merged player record`;
+      return `edited ${n?.player_tag}: ${changes(o, n, ['requested_group', 'notes']).join(', ')}`;
+    case 'check_seasons.insert': return `added season ${seasonName(n || {}, '')}: ${n?.peak_rank}, ${n?.wins ?? '?'}–${n?.losses ?? '?'}${n?.verified ? ', verified' : ''}`;
+    case 'check_seasons.delete': return `removed season ${seasonName(o || {}, '')}`;
+    case 'check_seasons.update': {
+      const c = changes(o, n, ['title_id', 'label', 'peak_rank', 'wins', 'losses', 'evidence_url', 'verified']);
+      return c.length ? `changed season ${seasonName(n || o || {}, '')}: ${c.join(', ')}` : `reordered season ${n?.label}`;
+    }
+    case 'leagues.update': {
+      const parts = Object.keys({ ...o?.settings, ...n?.settings })
+        .filter(k => JSON.stringify(o?.settings?.[k]) !== JSON.stringify(n?.settings?.[k]))
+        .map(k => `${k} ${JSON.stringify(o?.settings?.[k] ?? null)} → ${JSON.stringify(n?.settings?.[k] ?? null)}`);
+      if (o?.current_title !== n?.current_title) parts.unshift(`current title ${o?.current_title} → ${n?.current_title}`);
+      return 'changed league policy: ' + parts.join(', ');
+    }
+    case 'access.admin': return 'signed in with admin access';
+    case 'access.staff': return 'signed in with staff access';
+    case 'access.player': return 'signed in as a player';
+    case 'access.removed': return 'lost access (Discord role or membership removed)';
+    case 'player.registered': return `registered as ${d.activision_id}`;
+    case 'player.claimed': return `linked their account to existing record ${d.activision_id}`;
+    case 'player.id_added': return `changed Activision ID to ${d.activision_id} (old ID kept on record)`;
+    case 'player.id_updated': return `updated Activision ID formatting: ${d.activision_id}`;
+    case 'player.created': return `created player record ${d.activision_id}`;
+    case 'player.alias_added': return `added ID ${d.activision_id} to a player`;
+    case 'player.merged': return `merged ${d.removed_id} into ${d.kept_id}`;
+    default: return x.action;
+  }
+}
+
+async function viewLog() {
+  const who = el('select', { 'aria-label': 'Filter by person' }, el('option', { value: '' }, 'Everyone'),
+    [...S.members.entries()].filter(([, mm]) => mm.access !== 'player').map(([id, mm]) => el('option', { value: id }, mm.display_name)));
+  const list = el('ul', { class: 'timeline' });
+  const load = async () => {
+    let q = sb.from('audit_log').select('*').eq('league_id', S.league).order('at', { ascending: false }).limit(200);
+    if (who.value) q = q.eq('actor', who.value);
+    const rows = must(await q) || [];
+    list.replaceChildren(...(rows.length ? rows.map(x => el('li', {}, el('time', {}, fmt(x.at)), el('strong', {}, nameOf(x.actor)), ' ', describe(x),
+      x.check_id ? [' · ', el('a', { href: '#check-' + x.check_id }, 'open')] : x.detail?.player_id || x.detail?.kept ? [' · ', el('a', { href: '#player-' + (x.detail.kept || x.detail.player_id) }, 'player')] : null))
+      : [el('li', { class: 'muted' }, 'No activity yet.')]));
+  };
+  who.onchange = () => load().catch(e => toast(e.message, true));
+  page('log', el('h1', {}, 'Activity log'),
+    el('p', { class: 'muted' }, 'Every change, who made it and when. Entries can’t be edited or deleted from the site.'),
+    el('div', { style: 'max-width:320px;margin:12px 0' }, who), card(null, list));
+  await load();
+}
+
+// ---------- policy ----------
+function viewPolicy() {
+  const lg = league();
+  const s = { ...DEFAULT_SETTINGS, ...(lg?.settings || {}) };
+  const titles = Object.values(S.titles).sort((a, b) => b.sort - a.sort);
+  const cur = el('select', { value: lg.current_title }, opts(titles.map(t => [t.id, t.name]), lg.current_title));
+  const ranks = () => ranksOf(cur.value).slice(1);
+  const f = {
+    capB: el('select', {}), capC: el('select', {}),
+    minB: el('input', { type: 'number', min: 0, step: 1, value: s.minB }), minC: el('input', { type: 'number', min: 0, step: 1, value: s.minC }),
+    minS: el('input', { type: 'number', min: 1, step: 1, value: s.minS }), threshold: el('input', { type: 'number', min: 0, max: 100, value: s.threshold }),
+    reviewOnly: el('input', { value: (s.reviewOnly || []).join(', '), placeholder: 'MW4 S0, BO7 S4' }),
+  };
+  const fillCaps = () => {
+    for (const k of ['capB', 'capC']) { const v = f[k].value || s[k]; f[k].replaceChildren(...opts(ranks(), v)); f[k].value = ranks().includes(v) ? v : ranks().at(-1); }
+  };
+  fillCaps();
+  const counts = new Set(s.countTitles?.length ? s.countTitles : [lg.current_title]);
+  const countBox = el('div', { class: 'grid' }, titles.map(t => el('label', { class: 'vcell', style: 'display:flex;align-items:center;gap:8px;color:var(--ink)' },
+    el('input', { type: 'checkbox', value: t.id, checked: counts.has(t.id) }), t.name)));
+  const titleChange = el('p', { class: 'warn small' });
+  cur.onchange = () => {
+    fillCaps();
+    for (const cb of countBox.querySelectorAll('input')) cb.checked = cb.value === cur.value;
+    titleChange.textContent = cur.value !== lg.current_title ? `Switching to ${titleName(cur.value)} starts fresh: new checks use its ranks and only its seasons count. Past checks stay on every player’s profile.` : '';
+  };
+  const btn = el('button', {}, 'Save policy');
+  btn.onclick = () => busy(btn, async () => {
+    const n = v => Number(v);
+    const countTitles = [...countBox.querySelectorAll('input:checked')].map(cb => cb.value);
+    const next = { capB: f.capB.value, capC: f.capC.value, minB: n(f.minB.value), minC: n(f.minC.value), minS: n(f.minS.value), threshold: n(f.threshold.value),
+      reviewOnly: f.reviewOnly.value.split(',').map(x => x.trim()).filter(Boolean).slice(0, 30), countTitles: countTitles.length ? countTitles : [cur.value] };
+    if (![next.minB, next.minC].every(x => Number.isInteger(x) && x >= 0)) throw new Error('Minimum games must be whole numbers.');
+    if (!(Number.isInteger(next.minS) && next.minS >= 1)) throw new Error('Qualifying seasons must be at least 1.');
+    if (!(next.threshold >= 0 && next.threshold <= 100)) throw new Error('Win-rate threshold must be 0–100.');
+    if (ranks().indexOf(next.capB) < ranks().indexOf(next.capC)) throw new Error('Group B ceiling can’t be below Group C.');
+    if (cur.value !== lg.current_title && !confirm(`Switch ${lg.name} to ${titleName(cur.value)}?`)) return;
+    const rows = must(await sb.from('leagues').update({ settings: next, current_title: cur.value }).eq('id', S.league).select('settings,current_title'));
+    if (!rows?.length) throw new Error('Not saved: admin access needed.');
+    Object.assign(lg, rows[0]); titleChange.textContent = ''; toast('Policy saved. New submissions use it.');
+  });
+  page('policy', el('h1', {}, (lg?.name || '') + ' policy'),
+    el('p', { class: 'muted' }, 'Applies to checks screened from now on. Past results keep the policy they were screened with, and every change is logged.'),
+    card('Title',
+      el('label', {}, 'Current title (new checks and submissions use this)', cur), titleChange,
+      el('p', { class: 'muted small', style: 'margin:12px 0 4px' }, 'Seasons that count toward eligibility'), countBox,
+      el('p', { class: 'muted small' }, 'Seasons from unticked titles still show as history and get flagged if their peak is above the ceiling. A new title is added to the database with titles.sql.')),
+    card('Divisions',
+      el('div', { class: 'grid' },
+        el('label', {}, 'Group B ceiling', f.capB), el('label', {}, 'Group C ceiling', f.capC),
+        el('label', {}, 'Group B minimum games', f.minB), el('label', {}, 'Group C minimum games', f.minC),
+        el('label', {}, 'Qualifying seasons', f.minS), el('label', {}, 'Win-rate review threshold (%)', f.threshold)),
+      el('label', { style: 'margin-top:12px' }, 'Review-only seasons (comma separated, e.g. MW4 S0; shown and flagged, never counted)', f.reviewOnly)),
+    el('div', { class: 'actions' }, btn),
+    el('p', { class: 'muted small' }, 'Who counts as admin, staff or player is set by Discord role IDs in the database (leagues.sql), so league owners stay in control through their own roles.'));
+}
+
+boot().catch(e => renderMessage('Something went wrong', e.message || String(e)));

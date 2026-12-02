@@ -1,0 +1,9 @@
+{
+  "name": "RankVerify",
+  "short_name": "RankVerify",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0b101a",
+  "theme_color": "#0b101a",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
