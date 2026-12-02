@@ -13,7 +13,7 @@
 -- Blacksite COD League (admin: League admin · staff: Jr staff)
 insert into public.leagues (id, name, guild_id, admin_role_ids, staff_role_ids, player_role_ids, current_title) values
   ('blacksite', 'Blacksite COD League', '1491867658692333708',
-     array['1564483531315347557'], array['1504258579119476847'], '{}', 'mw4')
+     array['1504258579119476847'], array['1564483531315347557'], '{}', 'mw4')
 on conflict (id) do update set name = excluded.name, guild_id = excluded.guild_id, admin_role_ids = excluded.admin_role_ids,
   staff_role_ids = excluded.staff_role_ids, player_role_ids = excluded.player_role_ids;
 
