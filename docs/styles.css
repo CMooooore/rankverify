@@ -91,3 +91,8 @@ th{font-size:13px;color:var(--mute);font-weight:600}
   .row .hide-sm{display:none}
   .bar select{min-width:0;flex:1}
 }
+
+.md h2{font-size:24px;margin:18px 0 6px}.md h2:first-child{margin-top:0}
+.md h3{font-size:19px;margin:14px 0 4px}
+.md p{margin:6px 0}
+.md hr{border:0;border-top:1px solid var(--line);margin:16px 0}

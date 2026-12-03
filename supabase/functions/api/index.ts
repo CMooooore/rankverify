@@ -8,7 +8,20 @@ import { createClient } from 'jsr:@supabase/supabase-js@2';
 // ---- Screening rules (copied from docs/rankverify.js) ----
 const RANKS = ['Unknown', ...['Bronze', 'Silver', 'Gold', 'Platinum', 'Diamond', 'Crimson'].flatMap(r => ['I', 'II', 'III'].map(t => r + ' ' + t)), 'Iridescent', 'Top 250'];
 
-const DEFAULT_SETTINGS = { capB: 'Crimson III', capC: 'Diamond III', minB: 100, minC: 150, minS: 2, threshold: 65, reviewOnly: [], countTitles: [] };
+const DEFAULT_SETTINGS = {
+  names: { A: 'Group A', B: 'Group B', C: 'Group C' },
+  capB: 'Crimson III', capC: 'Diamond III', minB: 100, minC: 150, minS: 2, minCombinedB: 0, minCombinedC: 0, threshold: 65, kdReview: 0,
+  reviewOnly: [], countTitles: [], countSeasons: [], rules: { A: {}, B: {}, C: {} }, declarations: [], announcement: '',
+};
+const DETAIL_KEYS = ['noHistory', 'cmgUrl', 'cmgLifetime', 'cmgTitle', 'faceitUrl', 'proTitle', 'proLifetime', 'otherAccounts', 'decl'];
+
+const withDefaults = settings => {
+  const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  s.names = { ...DEFAULT_SETTINGS.names, ...(settings?.names || {}) };
+  s.rules = { A: {}, B: {}, C: {}, ...(settings?.rules || {}) };
+  return s;
+};
+const divName = (settings, g) => withDefaults(settings).names[g] || 'Group ' + g;
 
 function seasonKey(v) {
   return String(v ?? '').trim().toLowerCase().replace(/season\s*/g, 's').replace(/[^a-z0-9]/g, '');
@@ -16,26 +29,30 @@ function seasonKey(v) {
 const fullKey = (title, label) => seasonKey(`${title || ''} ${label || ''}`);
 
 function seasonPolicy(season, settings, checkTitle) {
-  const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  const s = withDefaults(settings);
   const t = season.title || checkTitle;
-  // A check always counts its own title; extra titles only apply alongside it.
-  const counts = Array.isArray(s.countTitles) && s.countTitles.includes(checkTitle) ? s.countTitles : [checkTitle];
-  if (!counts.includes(t)) return 'History only';
   const key = fullKey(t, season.label);
   if (season.label && (s.reviewOnly || []).map(seasonKey).includes(key)) return 'Review only';
-  return 'Count';
+  if (Array.isArray(s.countSeasons) && s.countSeasons.length) return season.label && s.countSeasons.map(seasonKey).includes(key) ? 'Count' : 'History only';
+  // A check always counts its own title; extra titles only apply alongside it.
+  const counts = Array.isArray(s.countTitles) && s.countTitles.includes(checkTitle) ? s.countTitles : [checkTitle];
+  return counts.includes(t) ? 'Count' : 'History only';
 }
 
 const isCount = x => Number.isInteger(x) && x >= 0;
 const num = v => (v === '' || v == null) ? NaN : Number(v);
+const money = n => '$' + Number(n).toLocaleString('en-US');
 
 function assess(input, g) {
-  const s = { ...DEFAULT_SETTINGS, ...(input.settings || {}) };
+  const s = withDefaults(input.settings);
+  const r = s.rules[g] || {};
+  const e = input.extras || {};
   const ranks = Array.isArray(input.ranks) && input.ranks.length ? input.ranks : RANKS;
   const title = input.title || '';
-  const flags = [], capped = g !== 'A';
+  const name = divName(s, g);
+  const flags = [], hardReasons = [], capped = g !== 'A';
   const all = (input.seasons || []).map(x => ({ ...x, title: x.title || title, policy: seasonPolicy(x, s, title) }));
-  const name = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || '(unlabelled)');
+  const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || '(unlabelled)');
   const count = all.filter(x => x.policy === 'Count');
   const valid = x => !!x.label && !!x.verified && x.rank !== 'Unknown' && (x.policy !== 'Count' || ranks.includes(x.rank)) && isCount(x.w) && isCount(x.l);
   const known = count.filter(x => x.label && x.verified && ranks.indexOf(x.rank) > 0);
@@ -43,32 +60,65 @@ function assess(input, g) {
   const capOK = !capped || capIdx > 0;
   const peak = Math.max(0, ...known.map(x => ranks.indexOf(x.rank)));
   const minimum = capped ? num(s['min' + g]) : 0, minS = num(s.minS), thr = num(s.threshold);
+  const combinedMin = capped ? num(s['minCombined' + g]) || 0 : 0;
   const thrOK = Number.isFinite(thr) && thr >= 0 && thr <= 100;
-  const qual = new Set(count.filter(x => valid(x) && x.w + x.l >= minimum).map(x => fullKey(x.title, x.label))).size;
-  const hard = capped && capOK && peak > capIdx;
+  const qualifying = count.filter(x => valid(x) && x.w + x.l >= minimum);
+  const qual = new Set(qualifying.map(x => fullKey(x.title, x.label))).size;
+  const combined = count.filter(valid).reduce((n, x) => n + x.w + x.l, 0);
 
   if (!String(input.player ?? '').trim()) flags.push('Player ID missing.');
   const keys = all.map(x => fullKey(x.title, x.label));
   if (new Set(keys).size !== keys.length) flags.push('Duplicate season labels need reconciling.');
-  if (!count.length || all.some(x => x.policy !== 'History only' && !valid(x))) flags.push('Missing or unverified evidence.');
-  if (capped && qual < minS) flags.push(`Insufficient qualifying seasons: ${qual} of ${minS}; each needs at least ${minimum} verified games.`);
+  const needsRanked = capped || all.length > 0;
+  if (needsRanked && (!count.length || all.some(x => x.policy !== 'History only' && !valid(x)))) flags.push('Missing or unverified ranked evidence.');
+  if (capped && qual < minS) flags.push(`Insufficient qualifying seasons: ${qual} of ${minS}${minimum > 1 ? `; each needs at least ${minimum} verified games` : ''}.`);
+  if (capped && combinedMin > 0 && combined < combinedMin) flags.push(`Only ${combined} verified ranked games across counted seasons; ${name} needs ${combinedMin}.`);
   for (const x of all) {
     const n = isCount(x.w) && isCount(x.l) ? x.w + x.l : 0;
-    if (thrOK && x.policy !== 'History only' && valid(x) && n >= 30 && 100 * x.w / n >= thr) flags.push(`${name(x)}: elevated win rate (${(100 * x.w / n).toFixed(1)}%); review opposition and performance.`);
+    if (thrOK && x.policy !== 'History only' && valid(x) && n >= 30 && 100 * x.w / n >= thr) flags.push(`${label(x)}: elevated win rate (${(100 * x.w / n).toFixed(1)}%); review opposition and performance.`);
+    const kdMax = num(s.kdReview);
+    if (kdMax > 0 && x.policy !== 'History only' && x.verified && Number.isFinite(num(x.kd)) && num(x.kd) >= kdMax) flags.push(`${label(x)}: high K/D (${Number(x.kd).toFixed(2)}); review against the division.`);
     if (capped && capOK && x.policy !== 'Count' && x.verified && ranks.indexOf(x.rank) > capIdx)
-      flags.push(`${name(x)}: ${x.policy === 'History only' ? 'earlier-title' : 'review-only'} peak (${x.rank}) exceeds the Group ${g} ceiling.`);
+      flags.push(`${label(x)}: ${x.policy === 'History only' ? 'uncounted' : 'review-only'} peak (${x.rank}) exceeds the ${name} ceiling.`);
   }
-  if (hard) flags.unshift(`Verified counted peak (${ranks[peak]}) exceeds the Group ${g} ceiling (${s['cap' + g]}).`);
+  if (capped && capOK && peak > capIdx) hardReasons.push(`Verified counted peak (${ranks[peak]}) exceeds the ${name} ceiling (${s['cap' + g]}).`);
+  if (capped && e.noHistory) flags.push('Player says they have no ranked history: apply the placement or provisional policy.');
+
+  // Player details: CMG, FACEIT, Pro Points, declarations.
+  let detailsNeeded = false;
+  if (r.cmgRequired) { detailsNeeded = true; if (!e.cmgUrl) flags.push('CMG profile required.'); }
+  if (r.faceitRequired) { detailsNeeded = true; if (!e.faceitUrl) flags.push('FACEIT profile required.'); }
+  const limit = (max, val, what, fmt) => {
+    if (max === '' || max == null || !Number.isFinite(Number(max))) return;
+    detailsNeeded = true;
+    const v = num(val);
+    if (!Number.isFinite(v)) { flags.push(`${what} not provided.`); return; }
+    if (v > Number(max)) (e.verified ? hardReasons : flags).push(`${what} ${fmt(v)} is over the ${name} limit of ${fmt(Number(max))}${e.verified ? '.' : ' (not yet verified).'}`);
+  };
+  limit(r.cmgLifetimeMax, e.cmgLifetime, 'Lifetime CMG earnings', money);
+  limit(r.cmgTitleMax, e.cmgTitle, 'CMG earnings on the current title', money);
+  limit(r.proTitleMax, e.proTitle, 'Pro Points on the current title', String);
+  limit(r.proLifetimeMax, e.proLifetime, 'Lifetime Pro Points', String);
+  for (const key of r.declarations || []) {
+    const d = (s.declarations || []).find(x => x.key === key);
+    if (!d) continue;
+    detailsNeeded = true;
+    const ans = e.decl?.[key];
+    if (ans === true) (e.verified ? hardReasons : flags).push(`Declared: ${d.label}. Not allowed in ${name}${e.verified ? '.' : ' (not yet verified).'}`);
+    else if (ans !== false) flags.push(`Not answered: ${d.label}.`);
+  }
+  if (detailsNeeded && !e.verified) flags.push('Player details (CMG / FACEIT / Pro Points / declarations) not yet verified by staff.');
 
   const bad = [];
   if (!thrOK) bad.push('win-rate threshold');
-  if (capped && !isCount(minimum)) bad.push(`Group ${g} minimum games`);
+  if (capped && !isCount(minimum)) bad.push(`${name} minimum games`);
   if (capped && !(Number.isInteger(minS) && minS >= 1)) bad.push('qualifying seasons');
-  if (capped && !capOK) bad.push(`Group ${g} ceiling`);
-  if (capped && ranks.indexOf(s.capB) < ranks.indexOf(s.capC)) bad.push('Group B ceiling is below Group C');
+  if (capped && !capOK) bad.push(`${name} ceiling`);
+  if (capped && ranks.indexOf(s.capB) < ranks.indexOf(s.capC)) bad.push(`${divName(s, 'B')} ceiling is below ${divName(s, 'C')}`);
   if (bad.length) flags.push('Invalid policy settings: ' + bad.join(', ') + '.');
 
-  return { decision: hard ? 'Ineligible' : flags.length ? 'Manual review' : 'Preliminary pass', peak: ranks[peak], qual, flags };
+  const hard = hardReasons.length > 0;
+  return { decision: hard ? 'Ineligible' : flags.length ? 'Manual review' : 'Preliminary pass', peak: ranks[peak], qual, combined, flags: [...hardReasons, ...flags] };
 }
 
 function assessAll(input) {
@@ -80,6 +130,32 @@ function totals(input) {
   const v = (input.seasons || []).filter(x => seasonPolicy({ ...x, title: x.title || title }, input.settings, title) === 'Count' && x.verified && isCount(x.w) && isCount(x.l));
   const w = v.reduce((n, x) => n + x.w, 0), l = v.reduce((n, x) => n + x.l, 0);
   return { w, l, rate: w + l ? (100 * w / (w + l)).toFixed(1) + '%' : 'Unknown' };
+}
+
+function requirements(settings, g) {
+  const s = withDefaults(settings);
+  const r = s.rules[g] || {};
+  const out = [];
+  const where = s.countSeasons?.length ? s.countSeasons.join(' and ') : 'counted seasons';
+  if (g !== 'A') {
+    const cap = s['cap' + g];
+    const next = RANKS[RANKS.indexOf(cap) + 1];
+    if (next) out.push(`No peak rank of ${next} or higher in ${where}`);
+    const combined = num(s['minCombined' + g]);
+    if (combined > 0) out.push(`At least ${combined} ranked games across ${where}`);
+    const per = num(s['min' + g]);
+    if (num(s.minS) >= 1) out.push(per > 1 ? `At least ${s.minS} seasons with ${per}+ ranked games each` : `Proof of peak rank for ${s.countSeasons?.length ? 'each of ' + where : `at least ${s.minS} season${s.minS > 1 ? 's' : ''}`}`);
+  }
+  if (r.cmgRequired) out.push('CMG account required');
+  if (r.faceitRequired) out.push('FACEIT account required');
+  const lim = (max, zero, some) => { if (max !== '' && max != null && Number.isFinite(Number(max))) out.push(Number(max) === 0 ? zero : some(Number(max))); };
+  lim(r.cmgLifetimeMax, 'No lifetime CMG earnings', m => `Maximum ${money(m)} lifetime CMG earnings`);
+  lim(r.cmgTitleMax, 'No CMG earnings on the current title', m => `Maximum ${money(m)} CMG earnings on the current title`);
+  lim(r.proTitleMax, 'No Pro Points on the current title', m => `Maximum ${m} Pro Points on the current title`);
+  lim(r.proLifetimeMax, 'No Pro Points on any title', m => `Maximum ${m} lifetime Pro Points`);
+  for (const key of r.declarations || []) { const d = (s.declarations || []).find(x => x.key === key); if (d) out.push(`Not allowed: ${d.label}`); }
+  for (const n of r.notes || []) if (String(n).trim()) out.push(String(n).trim());
+  return out;
 }
 // ---- End of screening rules ----
 
@@ -189,9 +265,9 @@ async function loadCheck(id: unknown) {
   return data;
 }
 
-async function transition(check: string, actor: string, from: string[], status: string, assessment: unknown, decision: string | null, note: string | null, message: string | null = null) {
+async function transition(check: string, actor: string, from: string[], status: string, assessment: unknown, decision: string | null, note: string | null, message: string | null = null, review: string | null = null) {
   const { data, error } = await db.rpc('rv_transition', {
-    p_check: check, p_actor: actor, p_from: from, p_status: status, p_assessment: assessment, p_decision: decision, p_note: note, p_message: message,
+    p_check: check, p_actor: actor, p_from: from, p_status: status, p_assessment: assessment, p_decision: decision, p_note: note, p_message: message, p_review: review,
   });
   if (error) throw String(error.message).includes('conflict') ? new HttpError(409, 'Someone else changed this check. Reload and try again.') : error;
   return data;
@@ -225,14 +301,15 @@ async function submit(user: any, body: any) {
   ]);
   const input = {
     player: c.player_tag, title: c.title_id, ranks: title?.ranks, settings: lg?.settings ?? {},
-    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: r.verified })),
+    extras: { ...(c.extras ?? {}), verified: !!c.extras_verified },
+    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd == null ? null : Number(r.kd), verified: r.verified })),
   };
   const result = assess(input, c.requested_group);
   const assessment = { ...result, totals: totals(input), divisions: assessAll(input), settings: input.settings, computed_at: new Date().toISOString() };
   const status = result.decision === 'Preliminary pass' ? 'passed' : 'needs_signoff';
   const check = await transition(c.id, user.id, ['draft', 'awaiting_staff'], status, assessment, null, null);
   await post(c.league_id, [
-    `**${md(lg?.name)}** · ${md(who!.name)} screened **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) for Group ${c.requested_group}: **${result.decision}**`,
+    `**${md(lg?.name)}** · ${md(who!.name)} screened **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) for ${md(divName(lg?.settings, c.requested_group))}: **${result.decision}**`,
     ...result.flags.slice(0, 5).map((f: string) => '• ' + md(f).slice(0, 160)),
     status === 'needs_signoff' ? 'Needs admin sign-off. ' + link(c.id) : link(c.id),
   ]);
@@ -244,12 +321,20 @@ async function decide(user: any, body: any) {
   const who = await accessFor(user.id, c.league_id);
   if (who?.access !== 'admin') throw new HttpError(403, 'Only league admins can sign off.');
   const decision = body.decision;
-  if (decision !== 'Eligible' && decision !== 'Ineligible') throw new HttpError(400, 'Pick Eligible or Ineligible.');
+  if (!['Eligible', 'Ineligible', 'Provisional'].includes(decision)) throw new HttpError(400, 'Pick Eligible, Provisional or Ineligible.');
+  if (c.status === 'final' && c.final_decision !== 'Provisional') throw new HttpError(409, 'This check is already final. Reopen it to change the decision.');
+  let review: string | null = null;
+  if (decision === 'Provisional') {
+    review = String(body.review_at ?? '');
+    const t = Date.parse(review + 'T00:00:00Z');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(review) || !(t > Date.now() - 86400000) || t > Date.now() + 180 * 86400000) throw new HttpError(400, 'Pick a review date within the next 6 months.');
+  }
   const note = text(body.note);
-  const check = await transition(c.id, user.id, ['passed', 'needs_signoff'], 'final', null, decision, note, text(body.message));
+  const check = await transition(c.id, user.id, ['passed', 'needs_signoff', 'final'], 'final', null, decision, note, text(body.message), review);
   const auto = c.assessment?.decision;
+  const { data: lgs } = await db.from('leagues').select('settings').eq('id', c.league_id).single();
   await post(c.league_id, [
-    `${md(who.name)} signed off **${md(c.player_tag)}** (Group ${c.requested_group}): **${decision}**` +
+    `${md(who.name)} signed off **${md(c.player_tag)}** (${md(divName(lgs?.settings, c.requested_group))}): **${decision}**${review ? ` until review on ${review}` : ''}` +
       ((auto === 'Ineligible' && decision === 'Eligible') || (auto === 'Preliminary pass' && decision === 'Ineligible') ? ` — overrides screening (${auto})` : ''),
     note ? '> ' + md(note).slice(0, 300) : '', link(c.id),
   ].filter(Boolean));
@@ -287,9 +372,9 @@ async function playerSend(user: any, body: any) {
   if (c.status !== 'player_draft') throw new HttpError(409, 'Already sent to staff.');
   const { count } = await db.from('check_seasons').select('id', { count: 'exact', head: true }).eq('check_id', c.id);
   if (!count) throw new HttpError(400, 'Add at least one season before sending.');
-  const { data: lg } = await db.from('leagues').select('name').eq('id', c.league_id).single();
+  const { data: lg } = await db.from('leagues').select('name,settings').eq('id', c.league_id).single();
   const check = await transition(c.id, user.id, ['player_draft'], 'awaiting_staff', null, null, null);
-  await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests Group ${c.requested_group}. Waiting for staff review.`, link(c.id)]);
+  await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests ${md(divName(lg?.settings, c.requested_group))}. Waiting for staff review.`, link(c.id)]);
   return { ok: true, status: check.status };
 }
 

@@ -1,5 +1,5 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy } from './rankverify.js';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -36,6 +36,8 @@ const isAdmin = () => access() === 'admin';
 const isStaff = () => access() === 'admin' || access() === 'staff';
 const titleName = id => S.titles[id]?.name || String(id || '').toUpperCase();
 const ranksOf = id => S.titles[id]?.ranks || RANKS;
+const dn = (g, settings) => divName(settings || league()?.settings, g);
+const decisionTone = d => d === 'Eligible' ? 'good' : d === 'Provisional' ? 'warn' : 'bad';
 const seasonName = (s, checkTitle) => (s.title_id && s.title_id !== checkTitle ? String(s.title_id).toUpperCase() + ' ' : '') + (s.label || '(unlabelled)');
 const tone = d => d === 'Ineligible' ? 'bad' : d === 'Manual review' ? 'warn' : 'good';
 const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } } };
@@ -119,6 +121,47 @@ function renderMessage(title, text, ...extra) {
 function renderSignedOut() {
   renderMessage('Sign in', 'Players: sign in to submit your rank history for division placement. Staff: sign in with the account that has your league role. RankVerify reads your roles in each league server; it never posts as you.',
     el('button', { class: 'big discord', onclick: signIn }, 'Sign in with Discord'));
+  sb.rpc('public_leagues').then(({ data }) => {
+    for (const l of data || []) app.append(el('div', { style: 'margin-top:28px' }, rulesBlock(l.name, l.title_name, l.settings)));
+  });
+}
+
+// ---------- requirements page ----------
+function inline(t) {
+  const out = [], re = /\*\*([^*]+)\*\*|\*([^*]+)\*/g; let i = 0, m;
+  while ((m = re.exec(t))) { if (m.index > i) out.push(t.slice(i, m.index)); out.push(m[1] != null ? el('strong', {}, m[1]) : el('em', {}, m[2])); i = re.lastIndex; }
+  if (i < t.length) out.push(t.slice(i));
+  return out;
+}
+// A small, safe Markdown reader for announcements: headings, lists, bold, italic, rules.
+function mdBlock(src) {
+  const box = el('div', { class: 'md' }); let list = null;
+  const text = String(src || '').replace(/<#\d+>/g, 'our Discord ticket channel').replace(/@(everyone|here)\b/g, '');
+  for (const raw of text.split('\n')) {
+    const t = raw.trim(), li = t.match(/^[-•]\s*(.+)/);
+    if (li && !/^-{3,}$/.test(t)) { if (!list) { list = el('ul', { class: 'flags' }); box.append(list); } list.append(el('li', {}, inline(li[1]))); continue; }
+    list = null;
+    if (!t) continue;
+    if (/^-{3,}$/.test(t)) { box.append(el('hr')); continue; }
+    const h = t.match(/^(#{1,3})\s+(.*)/);
+    if (h) { box.append(el(h[1].length === 1 ? 'h2' : 'h3', {}, inline(h[2]))); continue; }
+    box.append(el('p', {}, inline(t)));
+  }
+  return box;
+}
+function rulesBlock(name, title, settings) {
+  const s = withDefaults(settings);
+  return el('div', { class: 'col' },
+    el('h1', {}, name), el('p', { class: 'muted small' }, 'Current title: ' + title),
+    s.announcement ? card(null, mdBlock(s.announcement)) : null,
+    el('h2', {}, 'Division requirements'),
+    el('p', { class: 'muted small' }, 'These are the exact rules RankVerify screens against.'),
+    el('div', { class: 'grid', style: 'grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr))' },
+      ['A', 'B', 'C'].map(g => { const req = requirements(s, g); return card(s.names[g], el('ul', { class: 'flags' }, (req.length ? req : ['No restrictions']).map(t => el('li', {}, t)))); })));
+}
+function viewRules() {
+  const lg = league();
+  page('rules', rulesBlock(lg.name, titleName(lg.current_title), lg.settings));
 }
 function renderNoAccess() {
   renderMessage('No league access', 'You need to be a member of a connected league’s Discord server (with the right role, if the league requires one). Access also needs refreshing every 24 hours.',
@@ -139,9 +182,9 @@ function renderBar() {
 }
 function tabs(on) {
   let t;
-  if (!isStaff()) t = [['mine', 'My submissions'], ['submit', 'New submission'], ['profile', 'My profile']];
+  if (!isStaff()) t = [['mine', 'My submissions'], ['submit', 'New submission'], ['rules', 'Requirements'], ['profile', 'My profile']];
   else {
-    t = [['checks', 'Checks'], ['new', 'New check'], ['players', 'Players']];
+    t = [['checks', 'Checks'], ['new', 'New check'], ['players', 'Players'], ['rules', 'Requirements']];
     if (isAdmin()) t.push(['queue', 'Sign-off queue'], ['log', 'Activity log'], ['policy', 'Policy']);
   }
   return el('nav', { class: 'tabs', 'aria-label': 'Sections' }, t.map(([k, label]) =>
@@ -160,6 +203,7 @@ async function route() {
   renderBar();
   window.scrollTo(0, 0);
   try {
+    if (h === 'rules') return viewRules();
     if (!isStaff()) {
       if (h === 'profile' || !S.me) return viewProfile();
       if (h.startsWith('check-')) return await playerCheck(h.slice(6));
@@ -182,24 +226,25 @@ async function route() {
 }
 
 // ---------- assessment panel ----------
-function assessmentPanel(r, g, title, sub) {
+function assessmentPanel(r, g, title, sub, settings) {
   const m = [['Verified counted peak', r.peak], ['Counted matches', r.totals.w + r.totals.l], ['Win rate', r.totals.rate],
     ['Qualifying seasons', g === 'A' ? 'N/A' : `${r.qual} / ${r.minS ?? '—'}`]];
   return el('div', {},
     el('p', { class: 'small muted' }, title),
-    el('p', { class: 'verdict ' + tone(r.decision) }, `${r.decision} — Group ${g}`),
+    el('p', { class: 'verdict ' + tone(r.decision) }, `${r.decision} — ${dn(g, settings)}`),
     sub ? el('p', { class: 'small muted' }, sub) : null,
     el('div', { class: 'metrics' }, m.map(([k, v]) => el('div', {}, el('small', {}, k), el('div', { class: 'metric' }, v)))),
     el('h3', {}, 'Findings'),
     el('ul', { class: 'flags' }, r.flags.length ? r.flags.map(f => el('li', {}, f)) : el('li', { class: 'muted' }, 'No flags.')),
     el('h3', {}, 'All divisions'),
     el('div', { class: 'divs' }, ['C', 'B', 'A'].map(x => el('div', { class: x === g ? 'req' : '' },
-      el('span', {}, 'Group ' + x + (x === g ? ' (requested)' : '')), el('strong', { class: tone(r.divisions[x].decision) }, r.divisions[x].decision)))));
+      el('span', {}, dn(x, settings) + (x === g ? ' (requested)' : '')), el('strong', { class: tone(r.divisions[x].decision) }, r.divisions[x].decision)))));
 }
 
 // ---------- staff lists ----------
 function resultOf(c) {
-  if (c.final_decision) return [c.final_decision, c.final_decision === 'Eligible' ? 'good' : 'bad'];
+  if (c.final_decision === 'Provisional') return [`Provisional · review ${c.review_at || '?'}`, 'warn'];
+  if (c.final_decision) return [c.final_decision, decisionTone(c.final_decision)];
   if (c.assessment) return [c.assessment.decision, tone(c.assessment.decision)];
   return ['Not screened', 'muted'];
 }
@@ -207,12 +252,12 @@ function checkRow(c) {
   const [result, cls] = resultOf(c);
   return el('a', { class: 'row', href: '#check-' + c.id },
     el('div', {}, el('strong', {}, c.player_tag), el('div', { class: 'small muted' },
-      `${String(c.title_id).toUpperCase()} · Group ${c.requested_group} · ${c.source === 'player' ? 'player submission' : nameOf(c.submitted_by || c.created_by)}`)),
+      `${String(c.title_id).toUpperCase()} · ${dn(c.requested_group)} · ${c.source === 'player' ? 'player submission' : nameOf(c.submitted_by || c.created_by)}`)),
     el('span', { class: 'badge ' + c.status }, STATUS[c.status]),
     el('span', { class: 'hide-sm ' + cls }, result),
     el('span', { class: 'small muted hide-sm' }, fmt(c.updated_at)));
 }
-const CHECK_COLS = 'id,player_tag,player_id,title_id,source,requested_group,status,assessment,final_decision,updated_at,created_by,submitted_by';
+const CHECK_COLS = 'id,player_tag,player_id,title_id,source,requested_group,status,assessment,final_decision,review_at,updated_at,created_by,submitted_by';
 async function fetchChecks({ status, q, title, limit = 100, hideDrafting = false }) {
   let query = sb.from('checks').select(CHECK_COLS).eq('league_id', S.league).order('updated_at', { ascending: false }).limit(limit);
   if (status) query = query.eq('status', status);
@@ -249,13 +294,17 @@ async function viewList() {
 }
 
 async function viewQueue() {
-  const [needs, passes] = await Promise.all([fetchChecks({ status: 'needs_signoff' }), fetchChecks({ status: 'passed', limit: 25 })]);
+  const [needs, passes, prov] = await Promise.all([fetchChecks({ status: 'needs_signoff' }), fetchChecks({ status: 'passed', limit: 25 }),
+    sb.from('checks').select(CHECK_COLS).eq('league_id', S.league).eq('status', 'final').eq('final_decision', 'Provisional').order('review_at').limit(100).then(must)]);
   page('queue', el('h1', {}, 'Sign-off queue'),
     el('p', { class: 'muted' }, 'Checks with flags or an Ineligible result wait here for an admin decision.'),
     listOr(needs, 'Nothing waiting. Nice.'),
     el('h2', {}, 'Recent passes to spot-check'),
     el('p', { class: 'muted small' }, 'These passed screening automatically. Open a few each week and confirm or overturn them.'),
-    listOr(passes, 'No passes yet.'));
+    listOr(passes, 'No passes yet.'),
+    el('h2', {}, 'Provisional reviews'),
+    el('p', { class: 'muted small' }, 'Players approved on probation, soonest review first. Open one to confirm or deny.'),
+    listOr(prov || [], 'No provisional players.'));
 }
 
 // ---------- players (staff) ----------
@@ -323,7 +372,7 @@ async function viewPlayer(pid) {
 }
 
 // ---------- shared check editor ----------
-function blankRow(title) { return { title_id: title, label: '', peak_rank: 'Unknown', wins: null, losses: null, evidence_url: '', verified: false }; }
+function blankRow(title) { return { title_id: title, label: '', peak_rank: 'Unknown', wins: null, losses: null, kd: null, evidence_url: '', verified: false }; }
 
 // mode: 'staff' | 'player'
 function viewEditor(check, seasons, mode) {
@@ -333,7 +382,8 @@ function viewEditor(check, seasons, mode) {
   const m = {
     id: check?.id || null, league_id: check?.league_id || S.league, player_tag: check?.player_tag || (staff ? (store.get('rv-new-player') || '') : S.me?.activision_id || ''),
     requested_group: check?.requested_group || 'C', notes: check?.notes || '',
-    rows: seasons.length ? seasons.map(s => ({ ...s, evidence_url: s.evidence_url || '', _orig: JSON.stringify([s.title_id, s.label, s.peak_rank, s.wins, s.losses, s.evidence_url || '']) }))
+    extras: JSON.parse(JSON.stringify(check?.extras || {})), extrasVerified: !!check?.extras_verified,
+    rows: seasons.length ? seasons.map(s => ({ ...s, evidence_url: s.evidence_url || '', _orig: JSON.stringify([s.title_id, s.label, s.peak_rank, s.wins, s.losses, s.kd ?? null, s.evidence_url || '']) }))
       : [blankRow(checkTitle), blankRow(checkTitle)],
     removed: [],
   };
@@ -342,17 +392,24 @@ function viewEditor(check, seasons, mode) {
   const preview = el('div');
   const seasonBox = el('div');
   const dupNote = el('p', { class: 'small' });
-  const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, verified: r.verified });
+  const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd, verified: r.verified });
+  const origExtras = JSON.stringify(check?.extras || {});
+  const reqTitle = el('h3', {}), reqBox = el('ul', { class: 'flags' }), stampExtras = el('span', { class: 'small muted' });
   const refresh = () => {
+    reqTitle.textContent = `What ${dn(m.requested_group, settings)} requires`;
+    const req = requirements(settings, m.requested_group);
+    reqBox.replaceChildren(...(req.length ? req : ['No restrictions']).map(t => el('li', {}, t)));
+    stampExtras.textContent = check?.extras_verified && m.extrasVerified && JSON.stringify(m.extras) === origExtras
+      ? `by ${nameOf(check.extras_verified_by)} · ${fmt(check.extras_verified_at)}` : m.extrasVerified ? '(stamped to you when saved)' : '';
     for (const r of m.rows) if (r._badge) {
       const p = seasonPolicy({ title: r.title_id, label: r.label }, settings, checkTitle);
       r._badge.textContent = p; r._badge.className = 'badge' + (p !== 'Count' ? ' rev' : '');
     }
     if (!staff) return;
-    const input = { player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, seasons: m.rows.map(toInput) };
+    const input = { player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, extras: { ...m.extras, verified: m.extrasVerified }, seasons: m.rows.map(toInput) };
     const a = assess(input, m.requested_group);
     preview.replaceChildren(assessmentPanel({ ...a, minS: settings.minS, totals: totals(input), divisions: assessAll(input) }, m.requested_group,
-      'Live preview', 'The official screening runs when you submit.'));
+      'Live preview', 'The official screening runs when you submit.', settings));
   };
   const intOrNull = v => v === '' ? null : Number(v);
   const titleOpts = Object.values(S.titles).sort((a, b) => b.sort - a.sort).map(t => [t.id, t.id.toUpperCase()]);
@@ -361,7 +418,7 @@ function viewEditor(check, seasons, mode) {
       r._badge = el('span', { class: 'badge' });
       const note = el('span');
       const setStamp = () => {
-        const changed = r._orig !== JSON.stringify([r.title_id, r.label, r.peak_rank, r.wins, r.losses, r.evidence_url]);
+        const changed = r._orig !== JSON.stringify([r.title_id, r.label, r.peak_rank, r.wins, r.losses, r.kd ?? null, r.evidence_url]);
         note.textContent = r.verified_by && r.verified && !changed ? `Verified by ${staff ? nameOf(r.verified_by) : 'staff'} · ${fmt(r.verified_at)}`
           : r.verified ? (staff ? 'Will be stamped as verified by you when saved' : 'Changing this season clears its verification')
           : staff ? 'Not verified' : 'Staff will verify this';
@@ -376,6 +433,7 @@ function viewEditor(check, seasons, mode) {
         el('label', { class: 'rk' }, 'Peak rank', el('select', { value: r.peak_rank, onchange: on('peak_rank') }, opts(ranksOf(r.title_id), r.peak_rank))),
         el('label', {}, 'Wins', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.wins ?? '', oninput: on('wins', intOrNull) })),
         el('label', {}, 'Losses', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.losses ?? '', oninput: on('losses', intOrNull) })),
+        el('label', {}, 'Overall K/D', el('input', { type: 'number', min: 0, max: 20, step: 0.01, inputmode: 'decimal', placeholder: '1.05', value: r.kd ?? '', oninput: on('kd', v => v === '' ? null : Number(v)) })),
         el('button', { class: 'rm', 'aria-label': 'Remove season ' + (i + 1), onclick: () => { if (r.id) m.removed.push(r.id); m.rows.splice(i, 1); dirty(); drawSeasons(); } }, '×'),
         el('label', { class: 'wide' }, 'Proof link (Twitch clip, YouTube, Discord message)',
           el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: on('evidence_url', v => v.trim()) })),
@@ -388,21 +446,24 @@ function viewEditor(check, seasons, mode) {
   async function save() {
     m.player_tag = m.player_tag.trim();
     if (staff && !m.player_tag) throw new Error('Add the player’s Activision ID first.');
+    for (const k of ['cmgUrl', 'faceitUrl']) if (m.extras[k] && !/^https:\/\/\S+$/i.test(m.extras[k])) throw new Error('Profile links must start with https://');
+    for (const k of ['cmgLifetime', 'cmgTitle', 'proTitle', 'proLifetime']) if (m.extras[k] != null && !(Number.isFinite(m.extras[k]) && m.extras[k] >= 0)) throw new Error('Earnings and Pro Points must be 0 or more.');
     for (const r of m.rows) {
       if (r.evidence_url && !/^https:\/\/\S+$/i.test(r.evidence_url)) throw new Error(`Proof link for ${r.label || 'a season'} must start with https://`);
       for (const k of ['wins', 'losses']) if (r[k] != null && !(Number.isInteger(r[k]) && r[k] >= 0)) throw new Error(`${k} for ${r.label || 'a season'} must be a whole number.`);
+      if (r.kd != null && !(Number.isFinite(r.kd) && r.kd >= 0 && r.kd <= 20)) throw new Error(`K/D for ${r.label || 'a season'} must be between 0 and 20.`);
     }
     if (staff) {
       if (!m.id) {
         const pid = must(await sb.rpc('staff_player', { p_league: S.league, p_activision: m.player_tag }));
-        m.id = must(await sb.from('checks').insert({ league_id: S.league, title_id: checkTitle, player_id: pid, requested_group: m.requested_group, notes: m.notes }).select('id').single()).id;
-      } else must(await sb.from('checks').update({ requested_group: m.requested_group, notes: m.notes }).eq('id', m.id));
+        m.id = must(await sb.from('checks').insert({ league_id: S.league, title_id: checkTitle, player_id: pid, requested_group: m.requested_group, notes: m.notes, extras: m.extras, extras_verified: m.extrasVerified }).select('id').single()).id;
+      } else must(await sb.from('checks').update({ requested_group: m.requested_group, notes: m.notes, extras: m.extras, extras_verified: m.extrasVerified }).eq('id', m.id));
     } else {
-      must(await sb.rpc('player_set_group', { p_check: m.id, p_group: m.requested_group }));
+      must(await sb.rpc('player_update', { p_check: m.id, p_group: m.requested_group, p_extras: m.extras }));
     }
     if (m.removed.length) { must(await sb.from('check_seasons').delete().in('id', m.removed)); m.removed = []; }
     for (const [i, r] of m.rows.entries()) {
-      const p = { position: i, title_id: r.title_id, label: r.label.trim(), peak_rank: r.peak_rank, wins: r.wins, losses: r.losses, evidence_url: r.evidence_url || null, verified: staff ? r.verified : !!r.verified };
+      const p = { position: i, title_id: r.title_id, label: r.label.trim(), peak_rank: r.peak_rank, wins: r.wins, losses: r.losses, kd: r.kd ?? null, evidence_url: r.evidence_url || null, verified: staff ? r.verified : !!r.verified };
       if (r.id) must(await sb.from('check_seasons').update(p).eq('id', r.id));
       else r.id = must(await sb.from('check_seasons').insert({ check_id: m.id, ...p }).select('id').single()).id;
     }
@@ -470,6 +531,30 @@ function viewEditor(check, seasons, mode) {
     : el('div', {}, el('small', { class: 'muted' }, staff ? 'Player' : 'Submitting as'), el('div', { class: 'metric' }, m.player_tag),
         staff && check?.player_id ? el('a', { class: 'small', href: '#player-' + check.player_id }, 'View player profile') : null);
 
+  const decls = settings.declarations || [];
+  const setX = (k, v) => { if (v === '' || v == null || v === false) delete m.extras[k]; else m.extras[k] = v; dirty(); refresh(); };
+  const numIn = k => el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: m.extras[k] ?? '', oninput: e => setX(k, e.target.value === '' ? null : Number(e.target.value)) });
+  const urlIn = k => el('input', { type: 'url', placeholder: 'https://', maxlength: 300, value: m.extras[k] || '', oninput: e => setX(k, e.target.value.trim()) });
+  const row = 'display:flex;align-items:center;gap:8px;color:var(--ink)';
+  const detailsCard = card('Player details',
+    el('p', { class: 'muted small' }, staff ? 'Check these against the player’s CMG and FACEIT profiles, then tick Verified. Your name is stamped on it.' : 'Fill in what applies to you. Staff check these against your profiles; wrong answers can get you removed.'),
+    el('label', { style: row }, el('input', { type: 'checkbox', checked: !!m.extras.noHistory, onchange: e => setX('noHistory', e.target.checked) }), staff ? 'Player has no ranked history' : 'I have no ranked history to show'),
+    el('div', { class: 'grid', style: 'margin-top:8px' },
+      el('label', {}, 'CMG profile link', urlIn('cmgUrl')),
+      el('label', {}, 'CMG earnings, lifetime ($)', numIn('cmgLifetime')),
+      el('label', {}, 'CMG earnings, current title ($)', numIn('cmgTitle')),
+      el('label', {}, 'FACEIT profile link', urlIn('faceitUrl')),
+      el('label', {}, 'Pro Points, current title', numIn('proTitle')),
+      el('label', {}, 'Pro Points, lifetime', numIn('proLifetime'))),
+    el('label', { style: 'margin-top:12px' }, 'Other Activision accounts (blank if none)', el('input', { maxlength: 200, value: m.extras.otherAccounts || '', oninput: e => setX('otherAccounts', e.target.value.trim()) })),
+    decls.length ? el('div', { class: 'grid', style: 'margin-top:12px' }, decls.map(d => el('label', {}, d.label + '?',
+      el('select', { value: m.extras.decl?.[d.key] === true ? 'yes' : m.extras.decl?.[d.key] === false ? 'no' : '', onchange: e => {
+        const next = { ...(m.extras.decl || {}) };
+        if (e.target.value === '') delete next[d.key]; else next[d.key] = e.target.value === 'yes';
+        setX('decl', Object.keys(next).length ? next : null);
+      } }, el('option', { value: '' }, 'Choose'), el('option', { value: 'no' }, 'No'), el('option', { value: 'yes' }, 'Yes'))))) : null,
+    staff ? el('label', { style: row + ';margin-top:12px' }, el('input', { type: 'checkbox', checked: m.extrasVerified, onchange: e => { m.extrasVerified = e.target.checked; dirty(); refresh(); } }), 'Verified these details ', stampExtras) : null);
+  const reqCard = card(null, reqTitle, reqBox);
   const help = staff ? null : card('Before you send',
     el('ul', { class: 'flags' },
       el('li', {}, `List every ranked season you played in ${titleName(checkTitle)}, plus earlier titles if the league asks for them.`),
@@ -485,9 +570,9 @@ function viewEditor(check, seasons, mode) {
       el('div', { class: 'col' },
         card(null,
           el('div', { class: 'grid' }, playerField,
-            el('label', {}, 'Requested division', el('select', { value: m.requested_group, onchange: e => { m.requested_group = e.target.value; dirty(); refresh(); } }, opts(['A', 'B', 'C'], m.requested_group)))),
+            el('label', {}, 'Requested division', el('select', { value: m.requested_group, onchange: e => { m.requested_group = e.target.value; dirty(); refresh(); } }, opts(['C', 'B', 'A'].map(g => [g, dn(g, settings)]), m.requested_group)))),
           staff ? el('label', { style: 'margin-top:12px' }, 'Staff notes (players never see these)', el('textarea', { maxlength: 2000, value: m.notes, oninput: e => { m.notes = e.target.value; dirty(); } })) : null),
-        help,
+        reqCard, help, detailsCard,
         card('Seasons',
           staff ? el('p', { class: 'muted small' }, `Tick Verified only after checking the proof yourself; your name is stamped on it. Counting: ${(settings.countTitles?.length ? settings.countTitles : [checkTitle]).map(t => t.toUpperCase()).join(', ')}. Review-only: ${(settings.reviewOnly || []).join(', ') || 'none'}.`) : null,
           seasonBox,
@@ -554,7 +639,7 @@ async function viewCheck(id) {
 
 function seasonTable(seasons, settings, checkTitle, staffView) {
   return el('div', { class: 'scroll' }, el('table', {},
-    el('thead', {}, el('tr', {}, ['Season', 'Policy', 'Peak', 'W–L', 'Proof', 'Verified'].map(h => el('th', {}, h)))),
+    el('thead', {}, el('tr', {}, ['Season', 'Policy', 'Peak', 'W–L', 'K/D', 'Proof', 'Verified'].map(h => el('th', {}, h)))),
     el('tbody', {}, seasons.map(s => {
       const pol = seasonPolicy({ title: s.title_id, label: s.label }, settings, checkTitle);
       return el('tr', {},
@@ -562,9 +647,26 @@ function seasonTable(seasons, settings, checkTitle, staffView) {
         el('td', {}, el('span', { class: 'badge' + (pol !== 'Count' ? ' rev' : '') }, pol)),
         el('td', {}, s.peak_rank),
         el('td', {}, `${s.wins ?? '?'}–${s.losses ?? '?'}`),
+        el('td', {}, s.kd != null ? Number(s.kd).toFixed(2) : '—'),
         el('td', {}, s.evidence_url ? el('a', { href: s.evidence_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : el('span', { class: 'muted' }, 'None')),
         el('td', {}, s.verified ? (staffView ? el('span', {}, nameOf(s.verified_by), el('br'), el('span', { class: 'small muted' }, fmt(s.verified_at))) : '✓') : el('span', { class: 'warn' }, 'No')));
     }))));
+}
+
+function detailsTable(x, settings, c, staffView) {
+  x = x || {};
+  const link = u => u && /^https:\/\//i.test(u) ? el('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, 'Open profile') : el('span', { class: 'muted' }, u ? u : 'Not given');
+  const val = v => v == null || v === '' ? el('span', { class: 'muted' }, 'Not given') : String(v);
+  const rows = [
+    ['No ranked history', x.noHistory ? 'Yes' : 'No'],
+    ['CMG profile', link(x.cmgUrl)], ['CMG earnings, lifetime', x.cmgLifetime != null ? '$' + x.cmgLifetime : val(null)], ['CMG earnings, current title', x.cmgTitle != null ? '$' + x.cmgTitle : val(null)],
+    ['FACEIT profile', link(x.faceitUrl)], ['Pro Points, current title', val(x.proTitle)], ['Pro Points, lifetime', val(x.proLifetime)],
+    ['Other accounts', val(x.otherAccounts)],
+    ...(withDefaults(settings).declarations || []).map(d => [d.label + '?', x.decl?.[d.key] === true ? el('strong', { class: 'bad' }, 'Yes') : x.decl?.[d.key] === false ? 'No' : val(null)]),
+  ];
+  return el('div', {},
+    el('table', {}, el('tbody', {}, rows.map(([k, v]) => el('tr', {}, el('th', {}, k), el('td', {}, v))))),
+    staffView ? el('p', { class: 'small ' + (c.extras_verified ? 'muted' : 'warn') }, c.extras_verified ? `Verified by ${nameOf(c.extras_verified_by)} · ${fmt(c.extras_verified_at)}` : 'Not verified by staff') : null);
 }
 
 async function viewDetail(c, seasons) {
@@ -574,7 +676,8 @@ async function viewDetail(c, seasons) {
   const verdict = c.status === 'final'
     ? card(null,
         el('p', { class: 'small muted' }, 'Admin decision'),
-        el('p', { class: 'verdict ' + (c.final_decision === 'Eligible' ? 'good' : 'bad') }, `${c.final_decision} — Group ${c.requested_group}`),
+        el('p', { class: 'verdict ' + decisionTone(c.final_decision) }, `${c.final_decision} — ${dn(c.requested_group, settings)}`),
+        c.final_decision === 'Provisional' ? el('p', { class: 'warn' }, `On probation until review on ${c.review_at}.`) : null,
         el('p', { class: 'small muted' }, `Signed off by ${nameOf(c.decided_by)} · ${fmt(c.decided_at)}`),
         overrode ? el('p', { class: 'warn small' }, `Overrode the screening result (${a.decision}).`) : null,
         c.decision_note ? el('p', {}, 'Internal note: “', c.decision_note, '”') : null,
@@ -591,13 +694,15 @@ async function viewDetail(c, seasons) {
       toast(action === 'reopen' ? 'Reopened for changes.' : 'Decision saved.'); route();
     });
     const yes = el('button', {}, 'Approve: Eligible'), no = el('button', { class: 'danger' }, 'Deny: Ineligible'), back = el('button', { class: 'ghost' }, 'Reopen for changes');
+    const prov = el('button', { class: 'ghost' }, 'Provisional until'), date = el('input', { type: 'date', 'aria-label': 'Review date', style: 'width:auto', value: new Date(Date.now() + 14 * 864e5).toISOString().slice(0, 10) });
+    prov.onclick = () => go(prov, 'decide', { decision: 'Provisional', review_at: date.value });
     yes.onclick = () => go(yes, 'decide', { decision: 'Eligible' });
     no.onclick = () => go(no, 'decide', { decision: 'Ineligible' });
     back.onclick = () => go(back, 'reopen', {});
-    actions = card(c.status === 'final' ? 'Change this decision' : 'Admin sign-off',
+    actions = card(c.final_decision === 'Provisional' ? 'Provisional review' : c.status === 'final' ? 'Change this decision' : 'Admin sign-off',
       el('label', {}, 'Internal note', note),
       c.source === 'player' ? el('label', { style: 'margin-top:10px' }, 'Message to player', msg) : null,
-      el('div', { class: 'actions' }, c.status !== 'final' ? [yes, no] : null, back),
+      el('div', { class: 'actions' }, c.status !== 'final' || c.final_decision === 'Provisional' ? [yes, el('span', { style: 'display:inline-flex;gap:6px' }, prov, date), no] : null, back),
       c.status === 'final' ? el('p', { class: 'small muted' }, 'Reopening returns it to staff as a draft so evidence can be fixed and resubmitted.') : null);
   }
 
@@ -605,17 +710,18 @@ async function viewDetail(c, seasons) {
   page('checks',
     el('h1', {}, c.player_tag),
     el('p', {}, el('span', { class: 'badge ' + c.status }, STATUS[c.status]), ' ',
-      el('span', { class: 'muted small' }, `${titleName(c.title_id)} · Group ${c.requested_group} requested · ${c.source === 'player' ? 'player submission' : 'staff check'} · `),
+      el('span', { class: 'muted small' }, `${titleName(c.title_id)} · ${dn(c.requested_group, settings)} requested · ${c.source === 'player' ? 'player submission' : 'staff check'} · `),
       el('a', { class: 'small', href: '#player-' + c.player_id }, 'Player profile')),
     el('div', { class: 'layout' },
       el('div', { class: 'col' },
         verdict, actions,
         card('Seasons', seasonTable(seasons, settings, c.title_id, true),
           c.notes ? el('p', { class: 'small' }, el('strong', {}, 'Staff notes: '), c.notes) : null),
+        card('Player details', detailsTable(c.extras, settings, c, true)),
         card('Screenshots & video', filesBlock(c, isAdmin())),
         history),
       el('aside', { class: 'card' }, a
-        ? assessmentPanel({ ...a, minS: settings.minS }, c.requested_group, 'Official screening', `Screened by ${nameOf(c.submitted_by)} · ${fmt(c.submitted_at)}`)
+        ? assessmentPanel({ ...a, minS: settings.minS }, c.requested_group, 'Official screening', `Screened by ${nameOf(c.submitted_by)} · ${fmt(c.submitted_at)}`, settings)
         : el('p', { class: 'muted' }, 'No screening recorded.'))));
 
   const items = isAdmin()
@@ -650,15 +756,15 @@ async function viewMine() {
   page('mine', el('h1', {}, 'My submissions'),
     el('p', { class: 'muted small' }, `${S.me?.activision_id} · ${league()?.name} · current title ${titleName(league()?.current_title)}`),
     el('div', { class: 'list' }, rows.length ? rows.map(c => {
-      const res = c.status === 'final' ? [c.final_decision, c.final_decision === 'Eligible' ? 'good' : 'bad'] : [PLAYER_STATUS[c.status], c.status === 'player_draft' ? 'warn' : 'muted'];
+      const res = c.status === 'final' ? [c.final_decision, decisionTone(c.final_decision)] : [PLAYER_STATUS[c.status], c.status === 'player_draft' ? 'warn' : 'muted'];
       return el('a', { class: 'row', href: '#check-' + c.id },
-        el('div', {}, el('strong', {}, `${c.title_name} · Group ${c.requested_group}`), el('div', { class: 'small muted' }, 'Updated ' + fmt(c.updated_at))),
+        el('div', {}, el('strong', {}, `${c.title_name} · ${dn(c.requested_group)}`), el('div', { class: 'small muted' }, 'Updated ' + fmt(c.updated_at))),
         el('span', { class: res[1] }, res[0]), el('span', { class: 'hide-sm' }), el('span', { class: 'hide-sm small muted' }, c.player_message && c.status === 'player_draft' ? 'Changes requested' : ''));
     }) : el('p', { class: 'muted' }, 'Nothing yet. Start with New submission.')));
 }
 
 function viewPlayerNew() {
-  const group = el('select', { value: 'C' }, opts([['C', 'Group C'], ['B', 'Group B'], ['A', 'Group A']], 'C'));
+  const group = el('select', { value: 'C' }, opts(['C', 'B', 'A'].map(g => [g, dn(g)]), 'C'));
   const btn = el('button', {}, 'Start submission');
   btn.onclick = () => busy(btn, async () => {
     const id = must(await sb.rpc('player_start_check', { p_league: S.league, p_group: group.value }));
@@ -666,7 +772,7 @@ function viewPlayerNew() {
   });
   page('submit', el('h1', {}, 'New submission'),
     card(null,
-      el('p', {}, `For ${league()?.name}, ${titleName(league()?.current_title)}. Pick the division you’re applying for; staff decide where you’re eligible.`),
+      el('p', {}, `For ${league()?.name}, ${titleName(league()?.current_title)}. Pick the division you’re applying for; staff decide where you’re eligible. `, el('a', { href: '#rules' }, 'See each division’s requirements.')),
       el('label', {}, 'Division', group), el('div', { class: 'actions' }, btn)));
 }
 
@@ -678,19 +784,21 @@ async function playerCheck(id) {
   if (c.status === 'player_draft') return viewEditor(full, seasons, 'player');
   const done = c.status === 'final';
   page('mine',
-    el('h1', {}, `${c.title_name} · Group ${c.requested_group}`),
+    el('h1', {}, `${c.title_name} · ${dn(c.requested_group)}`),
     card(null,
       el('p', { class: 'small muted' }, 'Status'),
-      el('p', { class: 'verdict ' + (done ? (c.final_decision === 'Eligible' ? 'good' : 'bad') : '') },
-        done ? (c.final_decision === 'Eligible' ? `Approved for Group ${c.requested_group}` : `Not approved for Group ${c.requested_group}`) : PLAYER_STATUS[c.status]),
+      el('p', { class: 'verdict ' + (done ? decisionTone(c.final_decision) : '') },
+        done ? (c.final_decision === 'Eligible' ? `Approved for ${dn(c.requested_group)}` : c.final_decision === 'Provisional' ? `Provisionally approved for ${dn(c.requested_group)}` : `Not approved for ${dn(c.requested_group)}`) : PLAYER_STATUS[c.status]),
+      done && c.final_decision === 'Provisional' ? el('p', { class: 'muted' }, `Staff will review your play by ${c.review_at}. If you’re clearly above this division, you’ll be moved up.`) : null,
       c.player_message && done ? el('p', {}, '“', c.player_message, '”') : null,
       !done ? el('p', { class: 'muted' }, 'Staff are reviewing your proof. You’ll see the decision here.') : null),
     card('Your seasons', seasonTable(seasons, league()?.settings, c.title_id, false)),
+    card('Your details', detailsTable(c.extras, league()?.settings, c, false)),
     card('Your screenshots & video', filesBlock({ id: c.id, league_id: c.league_id }, false)));
 }
 
 // ---------- audit log ----------
-const LABELS = { requested_group: 'division', notes: 'notes', label: 'season', title_id: 'title', peak_rank: 'peak', wins: 'wins', losses: 'losses', evidence_url: 'proof link', verified: 'verified' };
+const LABELS = { kd: 'K/D', extras_verified: 'details verified', requested_group: 'division', notes: 'notes', label: 'season', title_id: 'title', peak_rank: 'peak', wins: 'wins', losses: 'losses', evidence_url: 'proof link', verified: 'verified' };
 function changes(o, n, keys) {
   return keys.filter(k => JSON.stringify(o?.[k]) !== JSON.stringify(n?.[k]))
     .map(k => k === 'notes' || k === 'evidence_url' ? `${LABELS[k]} changed` : `${LABELS[k] || k}: ${o?.[k] ?? '—'} → ${n?.[k] ?? '—'}`);
@@ -709,11 +817,12 @@ function describe(x) {
         return `screened ${n.player_tag}: ${n.assessment?.decision}`;
       }
       if (o?.player_id !== n?.player_id) return `moved ${n?.player_tag} to a merged player record`;
-      return `edited ${n?.player_tag}: ${changes(o, n, ['requested_group', 'notes']).join(', ')}`;
-    case 'check_seasons.insert': return `added season ${seasonName(n || {}, '')}: ${n?.peak_rank}, ${n?.wins ?? '?'}–${n?.losses ?? '?'}${n?.verified ? ', verified' : ''}`;
+      if (JSON.stringify(o?.extras) !== JSON.stringify(n?.extras)) return `edited ${n?.player_tag}'s player details${n?.extras_verified ? ' (verified)' : ''}`;
+      return `edited ${n?.player_tag}: ${changes(o, n, ['requested_group', 'notes', 'extras_verified']).join(', ')}`;
+    case 'check_seasons.insert': return `added season ${seasonName(n || {}, '')}: ${n?.peak_rank}, ${n?.wins ?? '?'}–${n?.losses ?? '?'}${n?.kd != null ? `, ${n.kd} K/D` : ''}${n?.verified ? ', verified' : ''}`;
     case 'check_seasons.delete': return `removed season ${seasonName(o || {}, '')}`;
     case 'check_seasons.update': {
-      const c = changes(o, n, ['title_id', 'label', 'peak_rank', 'wins', 'losses', 'evidence_url', 'verified']);
+      const c = changes(o, n, ['title_id', 'label', 'peak_rank', 'wins', 'losses', 'kd', 'evidence_url', 'verified']);
       return c.length ? `changed season ${seasonName(n || o || {}, '')}: ${c.join(', ')}` : `reordered season ${n?.label}`;
     }
     case 'leagues.update': {
@@ -760,22 +869,28 @@ async function viewLog() {
 // ---------- policy ----------
 function viewPolicy() {
   const lg = league();
-  const s = { ...DEFAULT_SETTINGS, ...(lg?.settings || {}) };
+  const s = withDefaults(lg?.settings);
   const titles = Object.values(S.titles).sort((a, b) => b.sort - a.sort);
   const cur = el('select', { value: lg.current_title }, opts(titles.map(t => [t.id, t.name]), lg.current_title));
   const ranks = () => ranksOf(cur.value).slice(1);
+  const numIn = (v, min = 0) => el('input', { type: 'number', min, step: 1, value: v ?? '' });
+  const names = { A: el('input', { value: s.names.A, maxlength: 24 }), B: el('input', { value: s.names.B, maxlength: 24 }), C: el('input', { value: s.names.C, maxlength: 24 }) };
   const f = {
     capB: el('select', {}), capC: el('select', {}),
-    minB: el('input', { type: 'number', min: 0, step: 1, value: s.minB }), minC: el('input', { type: 'number', min: 0, step: 1, value: s.minC }),
-    minS: el('input', { type: 'number', min: 1, step: 1, value: s.minS }), threshold: el('input', { type: 'number', min: 0, max: 100, value: s.threshold }),
-    reviewOnly: el('input', { value: (s.reviewOnly || []).join(', '), placeholder: 'MW4 S0, BO7 S4' }),
+    minB: numIn(s.minB), minC: numIn(s.minC), minCombinedB: numIn(s.minCombinedB), minCombinedC: numIn(s.minCombinedC),
+    minS: numIn(s.minS, 1), threshold: el('input', { type: 'number', min: 0, max: 100, value: s.threshold }),
+    kdReview: el('input', { type: 'number', min: 0, step: 0.05, value: s.kdReview || '', placeholder: 'Off' }),
+    reviewOnly: el('input', { value: (s.reviewOnly || []).join(', '), placeholder: 'BO7 S4' }),
+    countSeasons: el('input', { value: (s.countSeasons || []).join(', '), placeholder: 'Blank = every season of the ticked titles' }),
+    declarations: el('textarea', { rows: 3, value: (s.declarations || []).map(d => d.label).join('\n'), placeholder: 'Active or former CCL or U18 player' }),
+    announcement: el('textarea', { rows: 14, value: s.announcement || '', placeholder: '# Season 1\nBuy-ins, format, dates… (headings with #, lists with -, **bold**)' }),
   };
   const fillCaps = () => {
     for (const k of ['capB', 'capC']) { const v = f[k].value || s[k]; f[k].replaceChildren(...opts(ranks(), v)); f[k].value = ranks().includes(v) ? v : ranks().at(-1); }
   };
   fillCaps();
   const counts = new Set(s.countTitles?.length ? s.countTitles : [lg.current_title]);
-  const countBox = el('div', { class: 'grid' }, titles.map(t => el('label', { class: 'vcell', style: 'display:flex;align-items:center;gap:8px;color:var(--ink)' },
+  const countBox = el('div', { class: 'grid' }, titles.map(t => el('label', { style: 'display:flex;align-items:center;gap:8px;color:var(--ink)' },
     el('input', { type: 'checkbox', value: t.id, checked: counts.has(t.id) }), t.name)));
   const titleChange = el('p', { class: 'warn small' });
   cur.onchange = () => {
@@ -783,33 +898,84 @@ function viewPolicy() {
     for (const cb of countBox.querySelectorAll('input')) cb.checked = cb.value === cur.value;
     titleChange.textContent = cur.value !== lg.current_title ? `Switching to ${titleName(cur.value)} starts fresh: new checks use its ranks and only its seasons count. Past checks stay on every player’s profile.` : '';
   };
+
+  // Per-division rules
+  const rule = {};
+  const decKey = label => label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'q';
+  const ruleCard = g => {
+    const r = s.rules[g] || {};
+    const cb = (k, label) => el('label', { style: 'display:flex;align-items:center;gap:8px;color:var(--ink)' }, rule[g][k] = el('input', { type: 'checkbox', checked: !!r[k] }), label);
+    const lim = (k, label) => el('label', {}, label, rule[g][k] = el('input', { type: 'number', min: 0, step: 1, value: r[k] ?? '', placeholder: 'No limit' }));
+    rule[g] = {};
+    rule[g].decl = el('div', { class: 'grid' }, (s.declarations || []).map(d => el('label', { style: 'display:flex;align-items:center;gap:8px;color:var(--ink)' },
+      el('input', { type: 'checkbox', value: d.key, checked: (r.declarations || []).includes(d.key) }), 'Must answer No: ' + d.label)));
+    return card(null, el('h3', {}, names[g].value),
+      el('div', { class: 'grid' }, cb('cmgRequired', 'CMG required'), cb('faceitRequired', 'FACEIT required')),
+      el('div', { class: 'grid', style: 'margin-top:8px' },
+        lim('cmgLifetimeMax', 'Max lifetime CMG earnings ($)'), lim('cmgTitleMax', 'Max CMG earnings, current title ($)'),
+        lim('proTitleMax', 'Max Pro Points, current title (0 = none)'), lim('proLifetimeMax', 'Max lifetime Pro Points (0 = none)')),
+      el('div', { style: 'margin-top:8px' }, rule[g].decl),
+      el('label', { style: 'margin-top:8px' }, 'Extra rules shown to players (one per line)', rule[g].notes = el('textarea', { rows: 2, value: (r.notes || []).join('\n') })));
+  };
+
   const btn = el('button', {}, 'Save policy');
   btn.onclick = () => busy(btn, async () => {
-    const n = v => Number(v);
+    const n = v => v === '' ? null : Number(v);
     const countTitles = [...countBox.querySelectorAll('input:checked')].map(cb => cb.value);
-    const next = { capB: f.capB.value, capC: f.capC.value, minB: n(f.minB.value), minC: n(f.minC.value), minS: n(f.minS.value), threshold: n(f.threshold.value),
-      reviewOnly: f.reviewOnly.value.split(',').map(x => x.trim()).filter(Boolean).slice(0, 30), countTitles: countTitles.length ? countTitles : [cur.value] };
-    if (![next.minB, next.minC].every(x => Number.isInteger(x) && x >= 0)) throw new Error('Minimum games must be whole numbers.');
+    const list = v => v.split(',').map(x => x.trim()).filter(Boolean).slice(0, 30);
+    const declarations = f.declarations.value.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 10)
+      .map(label => ({ key: (s.declarations || []).find(d => d.label === label)?.key || decKey(label), label }));
+    const rules = {};
+    for (const g of ['A', 'B', 'C']) {
+      const R = rule[g], o = {};
+      if (R.cmgRequired.checked) o.cmgRequired = true;
+      if (R.faceitRequired.checked) o.faceitRequired = true;
+      for (const k of ['cmgLifetimeMax', 'cmgTitleMax', 'proTitleMax', 'proLifetimeMax']) if (R[k].value !== '') o[k] = Number(R[k].value);
+      const d = [...R.decl.querySelectorAll('input:checked')].map(x => x.value).filter(k => declarations.some(x => x.key === k));
+      if (d.length) o.declarations = d;
+      const notes = R.notes.value.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 10);
+      if (notes.length) o.notes = notes;
+      rules[g] = o;
+    }
+    const next = {
+      ...(lg.settings || {}),
+      names: { A: names.A.value.trim() || 'Group A', B: names.B.value.trim() || 'Group B', C: names.C.value.trim() || 'Group C' },
+      capB: f.capB.value, capC: f.capC.value, minB: n(f.minB.value), minC: n(f.minC.value),
+      minCombinedB: n(f.minCombinedB.value) || 0, minCombinedC: n(f.minCombinedC.value) || 0,
+      minS: n(f.minS.value), threshold: n(f.threshold.value), kdReview: n(f.kdReview.value) || 0,
+      reviewOnly: list(f.reviewOnly.value), countSeasons: list(f.countSeasons.value),
+      countTitles: countTitles.length ? countTitles : [cur.value], declarations, rules,
+      announcement: f.announcement.value.slice(0, 8000),
+    };
+    if (![next.minB, next.minC, next.minCombinedB, next.minCombinedC].every(x => Number.isInteger(x) && x >= 0)) throw new Error('Game minimums must be whole numbers.');
     if (!(Number.isInteger(next.minS) && next.minS >= 1)) throw new Error('Qualifying seasons must be at least 1.');
     if (!(next.threshold >= 0 && next.threshold <= 100)) throw new Error('Win-rate threshold must be 0–100.');
-    if (ranks().indexOf(next.capB) < ranks().indexOf(next.capC)) throw new Error('Group B ceiling can’t be below Group C.');
+    if (ranks().indexOf(next.capB) < ranks().indexOf(next.capC)) throw new Error(`${next.names.B} ceiling can’t be below ${next.names.C}.`);
     if (cur.value !== lg.current_title && !confirm(`Switch ${lg.name} to ${titleName(cur.value)}?`)) return;
     const rows = must(await sb.from('leagues').update({ settings: next, current_title: cur.value }).eq('id', S.league).select('settings,current_title'));
     if (!rows?.length) throw new Error('Not saved: admin access needed.');
-    Object.assign(lg, rows[0]); titleChange.textContent = ''; toast('Policy saved. New submissions use it.');
+    Object.assign(lg, rows[0]); titleChange.textContent = ''; toast('Policy saved. New screenings use it.');
   });
+
   page('policy', el('h1', {}, (lg?.name || '') + ' policy'),
-    el('p', { class: 'muted' }, 'Applies to checks screened from now on. Past results keep the policy they were screened with, and every change is logged.'),
-    card('Title',
+    el('p', { class: 'muted' }, 'Applies to checks screened from now on. Past results keep the policy they were screened with, and every change is logged. The Requirements page updates from these settings.'),
+    card('Title and seasons',
       el('label', {}, 'Current title (new checks and submissions use this)', cur), titleChange,
-      el('p', { class: 'muted small', style: 'margin:12px 0 4px' }, 'Seasons that count toward eligibility'), countBox,
-      el('p', { class: 'muted small' }, 'Seasons from unticked titles still show as history and get flagged if their peak is above the ceiling. A new title is added to the database with titles.sql.')),
+      el('p', { class: 'muted small', style: 'margin:12px 0 4px' }, 'Titles whose seasons count toward eligibility'), countBox,
+      el('label', { style: 'margin-top:12px' }, 'Only count these seasons (comma separated, e.g. BO7 S2, BO7 S3)', f.countSeasons),
+      el('label', { style: 'margin-top:12px' }, 'Review-only seasons (shown and flagged, never counted)', f.reviewOnly)),
     card('Divisions',
-      el('div', { class: 'grid' },
-        el('label', {}, 'Group B ceiling', f.capB), el('label', {}, 'Group C ceiling', f.capC),
-        el('label', {}, 'Group B minimum games', f.minB), el('label', {}, 'Group C minimum games', f.minC),
-        el('label', {}, 'Qualifying seasons', f.minS), el('label', {}, 'Win-rate review threshold (%)', f.threshold)),
-      el('label', { style: 'margin-top:12px' }, 'Review-only seasons (comma separated, e.g. MW4 S0; shown and flagged, never counted)', f.reviewOnly)),
+      el('div', { class: 'grid' }, el('label', {}, 'Top division name (no rank cap)', names.A), el('label', {}, 'Middle division name', names.B), el('label', {}, 'Lowest division name', names.C)),
+      el('div', { class: 'grid', style: 'margin-top:12px' },
+        el('label', {}, 'Middle: highest allowed peak', f.capB), el('label', {}, 'Lowest: highest allowed peak', f.capC),
+        el('label', {}, 'Middle: games per season', f.minB), el('label', {}, 'Lowest: games per season', f.minC),
+        el('label', {}, 'Middle: total games across counted seasons', f.minCombinedB), el('label', {}, 'Lowest: total games across counted seasons', f.minCombinedC),
+        el('label', {}, 'Qualifying seasons needed', f.minS), el('label', {}, 'Win-rate review threshold (%)', f.threshold),
+        el('label', {}, 'K/D review threshold (blank = off)', f.kdReview))),
+    card('Yes/no questions every player answers',
+      el('p', { class: 'muted small' }, 'One per line, phrased so that “Yes” is the restricted answer. Then tick which divisions require “No”.'), f.declarations),
+    el('h2', {}, 'Division rules'), ['A', 'B', 'C'].map(ruleCard),
+    card('Announcement (shown on the Requirements page and sign-in page)', f.announcement),
     el('div', { class: 'actions' }, btn),
     el('p', { class: 'muted small' }, 'Who counts as admin, staff or player is set by Discord role IDs in the database (leagues.sql), so league owners stay in control through their own roles.'));
 }

@@ -115,9 +115,9 @@ async function loadCheck(id: unknown) {
   return data;
 }
 
-async function transition(check: string, actor: string, from: string[], status: string, assessment: unknown, decision: string | null, note: string | null, message: string | null = null) {
+async function transition(check: string, actor: string, from: string[], status: string, assessment: unknown, decision: string | null, note: string | null, message: string | null = null, review: string | null = null) {
   const { data, error } = await db.rpc('rv_transition', {
-    p_check: check, p_actor: actor, p_from: from, p_status: status, p_assessment: assessment, p_decision: decision, p_note: note, p_message: message,
+    p_check: check, p_actor: actor, p_from: from, p_status: status, p_assessment: assessment, p_decision: decision, p_note: note, p_message: message, p_review: review,
   });
   if (error) throw String(error.message).includes('conflict') ? new HttpError(409, 'Someone else changed this check. Reload and try again.') : error;
   return data;
@@ -151,14 +151,15 @@ async function submit(user: any, body: any) {
   ]);
   const input = {
     player: c.player_tag, title: c.title_id, ranks: title?.ranks, settings: lg?.settings ?? {},
-    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: r.verified })),
+    extras: { ...(c.extras ?? {}), verified: !!c.extras_verified },
+    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd == null ? null : Number(r.kd), verified: r.verified })),
   };
   const result = assess(input, c.requested_group);
   const assessment = { ...result, totals: totals(input), divisions: assessAll(input), settings: input.settings, computed_at: new Date().toISOString() };
   const status = result.decision === 'Preliminary pass' ? 'passed' : 'needs_signoff';
   const check = await transition(c.id, user.id, ['draft', 'awaiting_staff'], status, assessment, null, null);
   await post(c.league_id, [
-    `**${md(lg?.name)}** · ${md(who!.name)} screened **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) for Group ${c.requested_group}: **${result.decision}**`,
+    `**${md(lg?.name)}** · ${md(who!.name)} screened **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) for ${md(divName(lg?.settings, c.requested_group))}: **${result.decision}**`,
     ...result.flags.slice(0, 5).map((f: string) => '• ' + md(f).slice(0, 160)),
     status === 'needs_signoff' ? 'Needs admin sign-off. ' + link(c.id) : link(c.id),
   ]);
@@ -170,12 +171,20 @@ async function decide(user: any, body: any) {
   const who = await accessFor(user.id, c.league_id);
   if (who?.access !== 'admin') throw new HttpError(403, 'Only league admins can sign off.');
   const decision = body.decision;
-  if (decision !== 'Eligible' && decision !== 'Ineligible') throw new HttpError(400, 'Pick Eligible or Ineligible.');
+  if (!['Eligible', 'Ineligible', 'Provisional'].includes(decision)) throw new HttpError(400, 'Pick Eligible, Provisional or Ineligible.');
+  if (c.status === 'final' && c.final_decision !== 'Provisional') throw new HttpError(409, 'This check is already final. Reopen it to change the decision.');
+  let review: string | null = null;
+  if (decision === 'Provisional') {
+    review = String(body.review_at ?? '');
+    const t = Date.parse(review + 'T00:00:00Z');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(review) || !(t > Date.now() - 86400000) || t > Date.now() + 180 * 86400000) throw new HttpError(400, 'Pick a review date within the next 6 months.');
+  }
   const note = text(body.note);
-  const check = await transition(c.id, user.id, ['passed', 'needs_signoff'], 'final', null, decision, note, text(body.message));
+  const check = await transition(c.id, user.id, ['passed', 'needs_signoff', 'final'], 'final', null, decision, note, text(body.message), review);
   const auto = c.assessment?.decision;
+  const { data: lgs } = await db.from('leagues').select('settings').eq('id', c.league_id).single();
   await post(c.league_id, [
-    `${md(who.name)} signed off **${md(c.player_tag)}** (Group ${c.requested_group}): **${decision}**` +
+    `${md(who.name)} signed off **${md(c.player_tag)}** (${md(divName(lgs?.settings, c.requested_group))}): **${decision}**${review ? ` until review on ${review}` : ''}` +
       ((auto === 'Ineligible' && decision === 'Eligible') || (auto === 'Preliminary pass' && decision === 'Ineligible') ? ` — overrides screening (${auto})` : ''),
     note ? '> ' + md(note).slice(0, 300) : '', link(c.id),
   ].filter(Boolean));
@@ -213,9 +222,9 @@ async function playerSend(user: any, body: any) {
   if (c.status !== 'player_draft') throw new HttpError(409, 'Already sent to staff.');
   const { count } = await db.from('check_seasons').select('id', { count: 'exact', head: true }).eq('check_id', c.id);
   if (!count) throw new HttpError(400, 'Add at least one season before sending.');
-  const { data: lg } = await db.from('leagues').select('name').eq('id', c.league_id).single();
+  const { data: lg } = await db.from('leagues').select('name,settings').eq('id', c.league_id).single();
   const check = await transition(c.id, user.id, ['player_draft'], 'awaiting_staff', null, null, null);
-  await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests Group ${c.requested_group}. Waiting for staff review.`, link(c.id)]);
+  await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests ${md(divName(lg?.settings, c.requested_group))}. Waiting for staff review.`, link(c.id)]);
   return { ok: true, status: check.status };
 }
 

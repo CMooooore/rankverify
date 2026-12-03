@@ -49,6 +49,12 @@ Allow about an hour. Steps 1–3 and 7 work fine on a phone. Steps 4–6 involve
    This also adds MW4 (the current title) and BO7 (so players can list earlier seasons as history).
 2. Open `supabase/leagues.sql`, replace every `PASTE_…` value with the IDs from step 1, paste it into a new query → **Run**. It refuses to run while any placeholder is left, which protects you from typos.
 
+### 3b. Run the updates
+In the SQL Editor, run these in order (each once):
+1. `supabase/update-2.sql`: per-season K/D, player details (CMG, FACEIT, Pro Points, yes/no questions), Provisional decisions and the public Requirements page.
+2. `supabase/blacksite-first-season.sql`: Blacksite counts BO7 seasons, with BO7 S4 review-only.
+3. `supabase/focus-season1.sql`: **only after FOCUS is added in `leagues.sql`**. Sets Open / Uppers / Lowers, their restrictions and the Season 1 announcement.
+
 ### 4. Create the Discord application
 
 1. Go to **discord.com/developers/applications** → *New Application* → name it *RankVerify*.

@@ -7,7 +7,7 @@ const rules = readFileSync(new URL('../docs/rankverify.js', import.meta.url), 'u
   .replace(/^export /gm, '');
 const template = readFileSync(new URL('./function-template.ts', import.meta.url), 'utf8');
 if (!template.includes('// @@RANKVERIFY@@')) throw new Error('marker missing');
-const out = template.replace('// @@RANKVERIFY@@', rules.trim());
+const out = template.replace('// @@RANKVERIFY@@', () => rules.trim());
 mkdirSync(new URL('../supabase/functions/api/', import.meta.url), { recursive: true });
 writeFileSync(new URL('../supabase/functions/api/index.ts', import.meta.url), out);
 console.log('Wrote supabase/functions/api/index.ts');
