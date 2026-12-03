@@ -232,7 +232,7 @@ async function playerSend(user: any, body: any) {
   const { data: owner } = await db.from('players').select('user_id').eq('id', c.player_id).maybeSingle();
   if (!who || owner?.user_id !== user.id) throw new HttpError(403, 'This is not your submission.');
   if (c.status !== 'player_draft') throw new HttpError(409, 'Already sent to staff.');
-  const { data: rows } = await db.from('check_seasons').select('id,label,peak_rank,wins,losses,evidence_url').eq('check_id', c.id).order('position');
+  const { data: rows } = await db.from('check_seasons').select('id,title_id,label,peak_rank,wins,losses,evidence_url').eq('check_id', c.id).order('position');
   const files = await proofFiles(c);
   if (!rows?.length && !c.extras?.noHistory) throw new HttpError(400, 'Add at least one season, or tick "I have no ranked history to show".');
   const gaps = (rows ?? []).map((r: any, i: number) => {
@@ -240,9 +240,22 @@ async function playerSend(user: any, body: any) {
     return miss.length ? `${String(r.label || '').trim() || 'Season ' + (i + 1)}: add ${miss.join(', ')}.` : null;
   }).filter(Boolean);
   if (gaps.length) throw new HttpError(400, gaps.slice(0, 3).join(' '));
-  const { data: lg } = await db.from('leagues').select('name,settings').eq('id', c.league_id).single();
+  if (body.agree !== true) throw new HttpError(400, 'Tick the box to agree to the declaration before sending.');
+  const [{ data: lg }, { data: ttl }] = await Promise.all([
+    db.from('leagues').select('name,settings').eq('id', c.league_id).single(),
+    db.from('titles').select('ranks').eq('id', c.title_id).single(),
+  ]);
+  // The player's agreement and their checklist at send time, stamped by the server so neither can be edited from the site.
+  const { sent: _old, ...extras } = c.extras ?? {};
+  const list = playerChecklist({ title: c.title_id, ranks: ttl?.ranks, settings: lg?.settings ?? {}, extras,
+    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: true, proof: hasProof(r, files) })) }, c.requested_group);
+  const warnings = list.filter((i: any) => !i.ok).map((i: any) => String(i.text).slice(0, 200)).slice(0, 10);
+  const sent = { agreed: true, agreed_at: new Date().toISOString(), agreed_by: who.name, activision_id: c.player_tag, policy: DECLARATION.version, warnings };
+  const { error: xerr } = await db.from('checks').update({ extras: { ...extras, sent } }).eq('id', c.id).eq('status', 'player_draft');
+  if (xerr) throw xerr;
   const check = await transition(c.id, user.id, ['player_draft'], 'awaiting_staff', null, null, null);
-  await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests ${md(divName(lg?.settings, c.requested_group))}. Waiting for staff review.`, link(c.id)]);
+  await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests ${md(divName(lg?.settings, c.requested_group))}. Waiting for staff review.`,
+    ...(warnings.length ? ['⚠️ Sent despite checklist warnings: ' + warnings.slice(0, 3).map((w: string) => md(w)).join('; ')] : []), link(c.id)]);
   return { ok: true, status: check.status };
 }
 
