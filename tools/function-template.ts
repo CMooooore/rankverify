@@ -219,8 +219,11 @@ async function returnToPlayer(user: any, body: any) {
   const who = await accessFor(user.id, c.league_id);
   if (!isStaff(who)) throw new HttpError(403, 'You are not staff in this league.');
   if (c.source !== 'player') throw new HttpError(400, 'Only player submissions can be sent back.');
-  const message = text(body.message);
-  if (!message) throw new HttpError(400, 'Tell the player what to fix.');
+  const { data: rows } = await db.from('check_seasons').select('id,title_id,label').eq('check_id', c.id);
+  // Staff pick pre-worded findings; the server builds the message, so no free text reaches the player.
+  const message = sendBackMessage(body.reasons, rows ?? [], c.title_id);
+  if (!message) throw new HttpError(400, 'Pick at least one finding for the player to fix.');
+  if (message.length > 500) throw new HttpError(400, 'Too many findings for one message. Remove some; you can send it back again later.');
   const check = await transition(c.id, user.id, ['awaiting_staff'], 'player_draft', null, null, null, message);
   await post(c.league_id, [`${md(who!.name)} sent **${md(c.player_tag)}**'s submission back to the player for changes.`, link(c.id)]);
   return { check };
