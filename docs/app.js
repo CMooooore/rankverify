@@ -1,5 +1,5 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps } from './rankverify.js';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -43,6 +43,14 @@ const tone = d => d === 'Ineligible' ? 'bad' : d === 'Manual review' ? 'warn' : 
 // Screenshots tied to one season are saved as <time>--season-<season id>--<name>.
 const seasonOfFile = n => (String(n).match(/--season-([0-9a-f-]{36})--/i) || [])[1] || null;
 const fileLabel = n => String(n).replace(/^\d+-+(season-[0-9a-f-]{36}--)?/i, '');
+// The player's agreement and any checklist warnings they sent despite, stamped by the server.
+const sentBlock = (x, staffView) => {
+  const s = x?.sent;
+  if (!s) return null;
+  return el('div', {},
+    el('p', { class: 'small muted' }, `Declaration agreed by ${s.agreed_by || 'the player'}${s.activision_id ? ` (${s.activision_id})` : ''} · ${fmt(s.agreed_at)} · policy ${s.policy}`),
+    staffView && s.warnings?.length ? el('div', { class: 'warn' }, el('strong', {}, 'Sent despite checklist warnings:'), el('ul', { class: 'flags' }, s.warnings.map(w => el('li', {}, w)))) : null);
+};
 const progress = (r, g, settings) => {
   if (g === 'A') return 'N/A';
   const s = withDefaults(settings), need = r.minS ?? s.minS, games = r.minGames ?? Number(s['min' + g]);
@@ -410,6 +418,19 @@ function viewEditor(check, seasons, mode) {
   const seasonBox = el('div');
   const dupNote = el('p', { class: 'small' });
   const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd, verified: r.verified, proof: proven(r) });
+  // Player checklist: public rules only, applied live to what the player has typed.
+  const checklistBox = el('div');
+  const checklist = g => playerChecklist({ player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, extras: m.extras,
+    seasons: m.rows.filter(r => !blank(r)).map(r => ({ ...toInput(r), verified: true })) }, g);
+  const drawChecklist = () => {
+    const items = checklist(m.requested_group), bad = items.filter(i => !i.ok);
+    const fits = bad.length ? ['C', 'B', 'A'].filter(g => g !== m.requested_group && checklist(g).every(i => i.ok)).map(g => dn(g, settings)) : [];
+    checklistBox.replaceChildren(
+      el('p', { class: bad.length ? 'warn' : 'good' }, bad.length ? `${bad.length} item${bad.length === 1 ? '' : 's'} to check for ${dn(m.requested_group, settings)}` : `Looks good for ${dn(m.requested_group, settings)} so far`),
+      el('ul', { class: 'flags' }, items.map(i => el('li', { class: i.ok ? '' : 'warn' }, (i.ok ? '✓ ' : '✗ ') + i.text))),
+      fits.length ? el('p', { class: 'small' }, `Based on what you entered, you may fit: ${fits.join(', ')}.`) : null,
+      el('p', { class: 'small muted' }, 'This is a guide, not a decision. Staff check everything against your proof. If you send with ✗ items, staff will see that you were warned.'));
+  };
   const origExtras = JSON.stringify(check?.extras || {});
   const reqTitle = el('h3', {}), reqBox = el('ul', { class: 'flags' }), stampExtras = el('span', { class: 'small muted' });
   const refresh = () => {
@@ -422,7 +443,7 @@ function viewEditor(check, seasons, mode) {
       const p = seasonPolicy({ title: r.title_id, label: r.label }, settings, checkTitle);
       r._badge.textContent = p; r._badge.className = 'badge' + (p !== 'Count' ? ' rev' : '');
     }
-    if (!staff) return;
+    if (!staff) { drawChecklist(); return; }
     const input = { player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, extras: { ...m.extras, verified: m.extrasVerified }, seasons: m.rows.filter(r => !blank(r)).map(toInput) };
     const a = assess(input, m.requested_group);
     preview.replaceChildren(assessmentPanel({ ...a, minS: settings.minS, totals: totals(input), divisions: assessAll(input) }, m.requested_group,
@@ -523,7 +544,7 @@ function viewEditor(check, seasons, mode) {
 
   const saveBtn = el('button', { class: 'ghost' }, 'Save draft');
   saveBtn.onclick = () => busy(saveBtn, async () => { const id = await save(); toast('Saved.'); reopenAt(id); });
-  const actions = [];
+  const actions = []; let declCard = null;
   if (staff) {
     const submitBtn = el('button', {}, 'Submit for screening');
     submitBtn.onclick = () => busy(submitBtn, async () => {
@@ -552,6 +573,10 @@ function viewEditor(check, seasons, mode) {
       actions.push(delBtn);
     }
   } else {
+    const agree = el('input', { type: 'checkbox' });
+    declCard = card('Declaration',
+      el('p', { class: 'small' }, DECLARATION.text),
+      el('label', { style: 'display:flex;align-items:center;gap:8px;color:var(--ink)' }, agree, `I agree. Stamp this submission as agreed by ${S.name} (${m.player_tag}).`));
     const sendBtn = el('button', {}, 'Send to staff');
     sendBtn.onclick = () => busy(sendBtn, async () => {
       const rows = m.rows.filter(r => !blank(r));
@@ -560,8 +585,11 @@ function viewEditor(check, seasons, mode) {
         const gaps = seasonGaps(toInput(r), null);
         if (gaps.length) throw new Error(`${r.label.trim() || 'Season row ' + (i + 1)}: add ${gaps.join(', ')}.${!r.id && gaps.some(g => g.startsWith('proof')) ? ' Save the draft first to attach a screenshot.' : ''}`);
       }
+      if (!agree.checked) throw new Error('Tick the box to agree to the declaration before sending.');
+      const warned = checklist(m.requested_group).filter(i => !i.ok);
+      if (warned.length && !confirm(`Your checklist still shows ${warned.length} problem${warned.length === 1 ? '' : 's'}:\n\n${warned.map(w => '• ' + w.text).join('\n')}\n\nStaff will see that you were warned. Send anyway?`)) return;
       if (!confirm('Send to staff? You can’t edit it after this unless staff send it back.')) return;
-      const id = await save(); await api('player_send', { check_id: id }); toast('Sent to staff.'); reopenAt(id);
+      const id = await save(); await api('player_send', { check_id: id, agree: true }); toast('Sent to staff.'); reopenAt(id);
     });
     const delBtn = el('button', { class: 'danger' }, 'Delete');
     delBtn.onclick = () => busy(delBtn, async () => {
@@ -622,6 +650,7 @@ function viewEditor(check, seasons, mode) {
     el('h1', {}, staff ? (m.id ? (check.source === 'player' ? 'Player submission' : 'Draft check') : 'New check') : 'Your submission'),
     el('p', { class: 'muted small' }, `${league()?.name} · ${titleName(checkTitle)}`, m.id ? ` · started ${fmt(check.created_at)}` : '', staff && check?.status ? ' · ' + STATUS[check.status] : ''),
     banner,
+    staff && check?.extras?.sent ? card(null, sentBlock(check.extras, true)) : null,
     el('div', { class: staff ? 'layout' : '' },
       el('div', { class: 'col' },
         card(null,
@@ -635,6 +664,7 @@ function viewEditor(check, seasons, mode) {
           el('div', { class: 'actions' }, el('button', { class: 'ghost', onclick: () => { m.rows.push(blankRow(checkTitle)); dirty(); drawSeasons(); } }, 'Add season'))),
         card('Screenshots & video',
           m.id ? (filesBox = filesBlock({ id: m.id, league_id: m.league_id }, true, { seasons: () => m.rows.filter(r => r.id && r.label.trim()).map(r => [r.id, seasonName(r, checkTitle)]), onChange: async () => { await loadFiles(); drawSeasons(); } })) : el('p', { class: 'muted' }, 'Save first, then attach screenshots or phone recordings.')),
+        staff ? null : card('Your checklist', checklistBox), declCard,
         el('div', { class: 'actions' }, actions)),
       staff ? el('aside', { class: 'card' }, preview) : null));
   drawSeasons();
@@ -736,6 +766,7 @@ function detailsTable(x, settings, c, staffView) {
   ];
   return el('div', {},
     el('table', {}, el('tbody', {}, rows.map(([k, v]) => el('tr', {}, el('th', {}, k), el('td', {}, v))))),
+    sentBlock(x, staffView),
     staffView ? el('p', { class: 'small ' + (c.extras_verified ? 'muted' : 'warn') }, c.extras_verified ? `Verified by ${nameOf(c.extras_verified_by)} · ${fmt(c.extras_verified_at)}` : 'Not verified by staff') : null);
 }
 

@@ -58,6 +58,62 @@ export function seasonGaps(x, ranks) {
   return gaps;
 }
 
+// Shown to players before they send. Bump the version when the wording changes.
+export const DECLARATION = {
+  version: '2026-12-v1',
+  text: 'I confirm that everything in this submission is accurate and belongs to my own account: my seasons, peak ranks, wins, losses, K/D, proof and player details. I understand that league staff will review my proof before my submission goes to an admin for the final decision, that I may be asked to fix or explain anything, and that false or misleading information can lead to denial, removal from a division or the league, or other action under league rules.',
+};
+
+// Player-facing checklist: only the public rules (the Requirements page), applied to what the player typed.
+// Never includes staff-only checks such as win rate or K/D. Returns [{ ok, text }].
+export function playerChecklist(input, g) {
+  const s = withDefaults(input.settings), r = s.rules[g] || {}, e = input.extras || {};
+  const ranks = Array.isArray(input.ranks) && input.ranks.length ? input.ranks : RANKS;
+  const title = input.title || '', name = divName(s, g), items = [];
+  const add = (ok, text) => items.push({ ok: !!ok, text });
+  const all = (input.seasons || []).map((x, i) => ({ ...x, _n: i + 1, title: x.title || title, policy: seasonPolicy(x, s, title) }));
+  const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || `Season row ${x._n}`);
+  if (!all.length) add(e.noHistory, e.noHistory ? 'No ranked history: staff will apply the placement policy' : 'Add your ranked seasons, or tick “I have no ranked history to show”');
+  for (const x of all) {
+    const gaps = seasonGaps(x, x.policy === 'Count' ? ranks : null);
+    add(!gaps.length, gaps.length ? `${label(x)}: add ${gaps.join(', ')}` : `${label(x)}: name, peak rank, W/L and proof added`);
+  }
+  if (g !== 'A' && all.length) {
+    const count = all.filter(x => x.policy === 'Count' && !seasonGaps(x, ranks).length);
+    const cap = s['cap' + g], capIdx = ranks.indexOf(cap);
+    if (capIdx > 0) {
+      const over = all.filter(x => x.policy === 'Count' && ranks.indexOf(x.rank) > capIdx);
+      add(!over.length, over.length ? `Peak above the ${name} cap (${cap}): ${over.map(x => `${label(x)} ${x.rank}`).join(', ')}` : `Peak rank ${cap} or lower`);
+    }
+    const min = num(s['min' + g]) || 0, minS = num(s.minS);
+    if (minS >= 1) {
+      const q = new Set(count.filter(x => x.w + x.l >= min).map(x => fullKey(x.title, x.label))).size;
+      add(q >= minS, `${q} of ${minS} season${minS == 1 ? '' : 's'}${min > 1 ? ` with ${min}+ games` : ''}`);
+    }
+    const combinedMin = num(s['minCombined' + g]) || 0;
+    if (combinedMin > 0) {
+      const n = count.reduce((t, x) => t + x.w + x.l, 0);
+      add(n >= combinedMin, `${n} of ${combinedMin} ranked games across counted seasons`);
+    }
+  }
+  if (r.cmgRequired) add(!!e.cmgUrl, 'CMG profile link added');
+  if (r.faceitRequired) add(!!e.faceitUrl, 'FACEIT profile link added');
+  const lim = (max, val, what, fmt) => {
+    if (max === '' || max == null || !Number.isFinite(Number(max))) return;
+    const v = num(val);
+    add(Number.isFinite(v) && v <= Number(max), Number.isFinite(v) ? `${what}: ${fmt(v)} (limit ${fmt(Number(max))})` : `${what}: not filled in (limit ${fmt(Number(max))})`);
+  };
+  lim(r.cmgLifetimeMax, e.cmgLifetime, 'Lifetime CMG earnings', money);
+  lim(r.cmgTitleMax, e.cmgTitle, 'CMG earnings, current title', money);
+  lim(r.proTitleMax, e.proTitle, 'Pro Points, current title', String);
+  lim(r.proLifetimeMax, e.proLifetime, 'Lifetime Pro Points', String);
+  for (const key of r.declarations || []) {
+    const d = (s.declarations || []).find(x => x.key === key);
+    if (d) add(e.decl?.[key] === false, e.decl?.[key] === true ? `${d.label}: answered Yes (not allowed in ${name})` : e.decl?.[key] === false ? `${d.label}: No` : `${d.label}: not answered`);
+  }
+  return items;
+}
+
 // input: { player, title, ranks, settings, extras, seasons: [{ title, label, rank, w, l, kd, verified, proof }] }
 // proof: the season has a proof link or a screenshot attached to that season.
 // extras: player details plus `verified` (staff confirmed them).
@@ -112,6 +168,7 @@ export function assess(input, g) {
   }
   if (capped && capOK && peak > capIdx) hardReasons.push(`Verified counted peak (${ranks[peak]}) exceeds the ${name} ceiling (${s['cap' + g]}).`);
   if (capped && e.noHistory) flags.push('Player says they have no ranked history: apply the placement or provisional policy.');
+  if (e.sent?.warnings?.length) flags.push(`Player was warned before sending and sent anyway: ${e.sent.warnings.join('; ')}.`);
 
   // Player details: CMG, FACEIT, Pro Points, declarations.
   let detailsNeeded = false;
