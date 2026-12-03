@@ -121,6 +121,7 @@ function renderMessage(title, text, ...extra) {
 function renderSignedOut() {
   renderMessage('Sign in', 'Players: sign in to submit your rank history for division placement. Staff: sign in with the account that has your league role. RankVerify reads your roles in each league server; it never posts as you.',
     el('button', { class: 'big discord', onclick: signIn }, 'Sign in with Discord'));
+  app.querySelector('.hero')?.prepend(el('img', { class: 'logo', src: 'logo-mark.svg', alt: 'RankVerify', width: 88, height: 88 }));
   sb.rpc('public_leagues').then(({ data }) => {
     for (const l of data || []) app.append(el('div', { style: 'margin-top:28px' }, rulesBlock(l.name, l.title_name, l.settings)));
   });

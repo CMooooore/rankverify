@@ -7,7 +7,9 @@ h1{font-size:clamp(28px,5vw,40px);line-height:1.05;margin:0 0 6px}
 h2{font-size:22px;margin:22px 0 8px}
 h3{font-size:18px;margin:0 0 6px}
 .top{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px max(4vw,14px);background:rgba(11,16,26,.94);border-bottom:1px solid var(--line);backdrop-filter:blur(6px)}
-.brand{font-size:26px;font-weight:700;color:var(--acc);text-decoration:none;letter-spacing:.5px}
+.brand{font-size:26px;font-weight:700;color:var(--acc);text-decoration:none;letter-spacing:.5px;display:inline-flex;align-items:center;gap:10px}
+.brand img{display:block}
+.hero .logo{display:block;margin:0 auto 12px}
 .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:1;justify-content:flex-end}
 .bar select{width:auto;min-width:150px}
 nav.tabs{display:flex;gap:6px;overflow-x:auto;padding:10px max(4vw,14px);border-bottom:1px solid var(--line)}
