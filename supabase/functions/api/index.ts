@@ -52,6 +52,59 @@ function seasonGaps(x, ranks) {
   return gaps;
 }
 
+const DECLARATION = {
+  version: '2026-12-v1',
+  text: 'I confirm that everything in this submission is accurate and belongs to my own account: my seasons, peak ranks, wins, losses, K/D, proof and player details. I understand that league staff will review my proof before my submission goes to an admin for the final decision, that I may be asked to fix or explain anything, and that false or misleading information can lead to denial, removal from a division or the league, or other action under league rules.',
+};
+
+function playerChecklist(input, g) {
+  const s = withDefaults(input.settings), r = s.rules[g] || {}, e = input.extras || {};
+  const ranks = Array.isArray(input.ranks) && input.ranks.length ? input.ranks : RANKS;
+  const title = input.title || '', name = divName(s, g), items = [];
+  const add = (ok, text) => items.push({ ok: !!ok, text });
+  const all = (input.seasons || []).map((x, i) => ({ ...x, _n: i + 1, title: x.title || title, policy: seasonPolicy(x, s, title) }));
+  const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || `Season row ${x._n}`);
+  if (!all.length) add(e.noHistory, e.noHistory ? 'No ranked history: staff will apply the placement policy' : 'Add your ranked seasons, or tick “I have no ranked history to show”');
+  for (const x of all) {
+    const gaps = seasonGaps(x, x.policy === 'Count' ? ranks : null);
+    add(!gaps.length, gaps.length ? `${label(x)}: add ${gaps.join(', ')}` : `${label(x)}: name, peak rank, W/L and proof added`);
+  }
+  if (g !== 'A' && all.length) {
+    const count = all.filter(x => x.policy === 'Count' && !seasonGaps(x, ranks).length);
+    const cap = s['cap' + g], capIdx = ranks.indexOf(cap);
+    if (capIdx > 0) {
+      const over = all.filter(x => x.policy === 'Count' && ranks.indexOf(x.rank) > capIdx);
+      add(!over.length, over.length ? `Peak above the ${name} cap (${cap}): ${over.map(x => `${label(x)} ${x.rank}`).join(', ')}` : `Peak rank ${cap} or lower`);
+    }
+    const min = num(s['min' + g]) || 0, minS = num(s.minS);
+    if (minS >= 1) {
+      const q = new Set(count.filter(x => x.w + x.l >= min).map(x => fullKey(x.title, x.label))).size;
+      add(q >= minS, `${q} of ${minS} season${minS == 1 ? '' : 's'}${min > 1 ? ` with ${min}+ games` : ''}`);
+    }
+    const combinedMin = num(s['minCombined' + g]) || 0;
+    if (combinedMin > 0) {
+      const n = count.reduce((t, x) => t + x.w + x.l, 0);
+      add(n >= combinedMin, `${n} of ${combinedMin} ranked games across counted seasons`);
+    }
+  }
+  if (r.cmgRequired) add(!!e.cmgUrl, 'CMG profile link added');
+  if (r.faceitRequired) add(!!e.faceitUrl, 'FACEIT profile link added');
+  const lim = (max, val, what, fmt) => {
+    if (max === '' || max == null || !Number.isFinite(Number(max))) return;
+    const v = num(val);
+    add(Number.isFinite(v) && v <= Number(max), Number.isFinite(v) ? `${what}: ${fmt(v)} (limit ${fmt(Number(max))})` : `${what}: not filled in (limit ${fmt(Number(max))})`);
+  };
+  lim(r.cmgLifetimeMax, e.cmgLifetime, 'Lifetime CMG earnings', money);
+  lim(r.cmgTitleMax, e.cmgTitle, 'CMG earnings, current title', money);
+  lim(r.proTitleMax, e.proTitle, 'Pro Points, current title', String);
+  lim(r.proLifetimeMax, e.proLifetime, 'Lifetime Pro Points', String);
+  for (const key of r.declarations || []) {
+    const d = (s.declarations || []).find(x => x.key === key);
+    if (d) add(e.decl?.[key] === false, e.decl?.[key] === true ? `${d.label}: answered Yes (not allowed in ${name})` : e.decl?.[key] === false ? `${d.label}: No` : `${d.label}: not answered`);
+  }
+  return items;
+}
+
 function assess(input, g) {
   const s = withDefaults(input.settings);
   const r = s.rules[g] || {};
@@ -103,6 +156,7 @@ function assess(input, g) {
   }
   if (capped && capOK && peak > capIdx) hardReasons.push(`Verified counted peak (${ranks[peak]}) exceeds the ${name} ceiling (${s['cap' + g]}).`);
   if (capped && e.noHistory) flags.push('Player says they have no ranked history: apply the placement or provisional policy.');
+  if (e.sent?.warnings?.length) flags.push(`Player was warned before sending and sent anyway: ${e.sent.warnings.join('; ')}.`);
 
   // Player details: CMG, FACEIT, Pro Points, declarations.
   let detailsNeeded = false;
@@ -402,7 +456,7 @@ async function playerSend(user: any, body: any) {
   const { data: owner } = await db.from('players').select('user_id').eq('id', c.player_id).maybeSingle();
   if (!who || owner?.user_id !== user.id) throw new HttpError(403, 'This is not your submission.');
   if (c.status !== 'player_draft') throw new HttpError(409, 'Already sent to staff.');
-  const { data: rows } = await db.from('check_seasons').select('id,label,peak_rank,wins,losses,evidence_url').eq('check_id', c.id).order('position');
+  const { data: rows } = await db.from('check_seasons').select('id,title_id,label,peak_rank,wins,losses,evidence_url').eq('check_id', c.id).order('position');
   const files = await proofFiles(c);
   if (!rows?.length && !c.extras?.noHistory) throw new HttpError(400, 'Add at least one season, or tick "I have no ranked history to show".');
   const gaps = (rows ?? []).map((r: any, i: number) => {
@@ -410,9 +464,22 @@ async function playerSend(user: any, body: any) {
     return miss.length ? `${String(r.label || '').trim() || 'Season ' + (i + 1)}: add ${miss.join(', ')}.` : null;
   }).filter(Boolean);
   if (gaps.length) throw new HttpError(400, gaps.slice(0, 3).join(' '));
-  const { data: lg } = await db.from('leagues').select('name,settings').eq('id', c.league_id).single();
+  if (body.agree !== true) throw new HttpError(400, 'Tick the box to agree to the declaration before sending.');
+  const [{ data: lg }, { data: ttl }] = await Promise.all([
+    db.from('leagues').select('name,settings').eq('id', c.league_id).single(),
+    db.from('titles').select('ranks').eq('id', c.title_id).single(),
+  ]);
+  // The player's agreement and their checklist at send time, stamped by the server so neither can be edited from the site.
+  const { sent: _old, ...extras } = c.extras ?? {};
+  const list = playerChecklist({ title: c.title_id, ranks: ttl?.ranks, settings: lg?.settings ?? {}, extras,
+    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: true, proof: hasProof(r, files) })) }, c.requested_group);
+  const warnings = list.filter((i: any) => !i.ok).map((i: any) => String(i.text).slice(0, 200)).slice(0, 10);
+  const sent = { agreed: true, agreed_at: new Date().toISOString(), agreed_by: who.name, activision_id: c.player_tag, policy: DECLARATION.version, warnings };
+  const { error: xerr } = await db.from('checks').update({ extras: { ...extras, sent } }).eq('id', c.id).eq('status', 'player_draft');
+  if (xerr) throw xerr;
   const check = await transition(c.id, user.id, ['player_draft'], 'awaiting_staff', null, null, null);
-  await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests ${md(divName(lg?.settings, c.requested_group))}. Waiting for staff review.`, link(c.id)]);
+  await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests ${md(divName(lg?.settings, c.requested_group))}. Waiting for staff review.`,
+    ...(warnings.length ? ['⚠️ Sent despite checklist warnings: ' + warnings.slice(0, 3).map((w: string) => md(w)).join('; ')] : []), link(c.id)]);
   return { ok: true, status: check.status };
 }
 
