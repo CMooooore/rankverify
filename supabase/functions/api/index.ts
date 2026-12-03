@@ -52,6 +52,47 @@ function seasonGaps(x, ranks) {
   return gaps;
 }
 
+const SEND_BACK = [
+  { key: 'proof-missing', season: true, text: 'Add proof for this season: a screenshot or clip of your rank and record.' },
+  { key: 'proof-no-id', season: true, text: 'Your proof doesn’t show your Activision ID. Use one where your ID is visible.' },
+  { key: 'proof-wrong-season', season: true, text: 'Your proof is from a different season. Attach proof for this season.' },
+  { key: 'proof-unclear', season: true, text: 'Your proof is blurry, cropped or won’t open. Upload a clear screenshot or public link.' },
+  { key: 'proof-no-peak', season: true, text: 'Your proof doesn’t show your peak rank. Add one that does.' },
+  { key: 'proof-no-record', season: true, text: 'Your proof doesn’t show your wins and losses. Add one that does.' },
+  { key: 'rank-mismatch', season: true, text: 'The peak rank you entered doesn’t match your proof. Enter the rank shown.' },
+  { key: 'wl-mismatch', season: true, text: 'The wins/losses you entered don’t match your proof. Enter the W/L shown.' },
+  { key: 'kd-mismatch', season: true, text: 'The K/D you entered doesn’t match your proof. Enter the K/D shown.' },
+  { key: 'name-mismatch', season: true, text: 'The season name doesn’t match your proof. Use the season shown (e.g. S2).' },
+  { key: 'duplicate', season: true, text: 'This season is listed twice. Remove the duplicate row.' },
+  { key: 'not-ranked', season: true, text: 'This isn’t ranked play. Only list ranked seasons.' },
+  { key: 'missing-seasons', text: 'List every ranked season the league counts (see Requirements).' },
+  { key: 'id-mismatch', text: 'The Activision ID on your proof doesn’t match your profile. Use proof from this account or update your ID.' },
+  { key: 'cmg-missing', text: 'Add your CMG profile link under Player details.' },
+  { key: 'faceit-missing', text: 'Add your FACEIT profile link under Player details.' },
+  { key: 'earnings-mismatch', text: 'Your CMG earnings or Pro Points don’t match your profiles. Update them.' },
+  { key: 'other-accounts', text: 'List all your Activision accounts under Other accounts.' },
+  { key: 'questions', text: 'Answer every yes/no question under Player details.' },
+  { key: 'wrong-division', text: 'Your entries don’t fit the division you picked. Choose the division that matches your rank.' },
+  { key: 'link-private', text: 'One of your links is private or broken. Make it public or upload a screenshot.' },
+];
+
+function sendBackMessage(reasons, seasons, checkTitle) {
+  const lines = [];
+  for (const r of (Array.isArray(reasons) ? reasons : []).slice(0, 12)) {
+    const def = SEND_BACK.find(x => x.key === r?.key);
+    if (!def) continue;
+    let who = '';
+    if (def.season) {
+      const s = (seasons || []).find(x => x.id === r.season);
+      if (!s) continue;
+      who = (s.title_id && s.title_id !== checkTitle ? String(s.title_id).toUpperCase() + ' ' : '') + (String(s.label || '').trim() || 'Unnamed season') + ': ';
+    }
+    const line = '• ' + who + def.text;
+    if (!lines.includes(line)) lines.push(line);
+  }
+  return lines.length ? 'Please fix the following, then send again:\n' + lines.join('\n') : null;
+}
+
 const DECLARATION = {
   version: '2026-12-v1',
   text: 'I confirm that everything in this submission is accurate and belongs to my own account: my seasons, peak ranks, wins, losses, K/D, proof and player details. I understand that league staff will review my proof before my submission goes to an admin for the final decision, that I may be asked to fix or explain anything, and that false or misleading information can lead to denial, removal from a division or the league, or other action under league rules.',
@@ -443,8 +484,11 @@ async function returnToPlayer(user: any, body: any) {
   const who = await accessFor(user.id, c.league_id);
   if (!isStaff(who)) throw new HttpError(403, 'You are not staff in this league.');
   if (c.source !== 'player') throw new HttpError(400, 'Only player submissions can be sent back.');
-  const message = text(body.message);
-  if (!message) throw new HttpError(400, 'Tell the player what to fix.');
+  const { data: rows } = await db.from('check_seasons').select('id,title_id,label').eq('check_id', c.id);
+  // Staff pick pre-worded findings; the server builds the message, so no free text reaches the player.
+  const message = sendBackMessage(body.reasons, rows ?? [], c.title_id);
+  if (!message) throw new HttpError(400, 'Pick at least one finding for the player to fix.');
+  if (message.length > 500) throw new HttpError(400, 'Too many findings for one message. Remove some; you can send it back again later.');
   const check = await transition(c.id, user.id, ['awaiting_staff'], 'player_draft', null, null, null, message);
   await post(c.league_id, [`${md(who!.name)} sent **${md(c.player_tag)}**'s submission back to the player for changes.`, link(c.id)]);
   return { check };
