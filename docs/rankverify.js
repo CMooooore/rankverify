@@ -58,6 +58,51 @@ export function seasonGaps(x, ranks) {
   return gaps;
 }
 
+// Pre-worded findings staff pick when sending a submission back. season: true = tied to one season.
+// The server builds the player's message from these keys, so staff can't send free text.
+export const SEND_BACK = [
+  { key: 'proof-missing', season: true, text: 'Add proof for this season: a screenshot or clip of your rank and record.' },
+  { key: 'proof-no-id', season: true, text: 'Your proof doesn’t show your Activision ID. Use one where your ID is visible.' },
+  { key: 'proof-wrong-season', season: true, text: 'Your proof is from a different season. Attach proof for this season.' },
+  { key: 'proof-unclear', season: true, text: 'Your proof is blurry, cropped or won’t open. Upload a clear screenshot or public link.' },
+  { key: 'proof-no-peak', season: true, text: 'Your proof doesn’t show your peak rank. Add one that does.' },
+  { key: 'proof-no-record', season: true, text: 'Your proof doesn’t show your wins and losses. Add one that does.' },
+  { key: 'rank-mismatch', season: true, text: 'The peak rank you entered doesn’t match your proof. Enter the rank shown.' },
+  { key: 'wl-mismatch', season: true, text: 'The wins/losses you entered don’t match your proof. Enter the W/L shown.' },
+  { key: 'kd-mismatch', season: true, text: 'The K/D you entered doesn’t match your proof. Enter the K/D shown.' },
+  { key: 'name-mismatch', season: true, text: 'The season name doesn’t match your proof. Use the season shown (e.g. S2).' },
+  { key: 'duplicate', season: true, text: 'This season is listed twice. Remove the duplicate row.' },
+  { key: 'not-ranked', season: true, text: 'This isn’t ranked play. Only list ranked seasons.' },
+  { key: 'missing-seasons', text: 'List every ranked season the league counts (see Requirements).' },
+  { key: 'id-mismatch', text: 'The Activision ID on your proof doesn’t match your profile. Use proof from this account or update your ID.' },
+  { key: 'cmg-missing', text: 'Add your CMG profile link under Player details.' },
+  { key: 'faceit-missing', text: 'Add your FACEIT profile link under Player details.' },
+  { key: 'earnings-mismatch', text: 'Your CMG earnings or Pro Points don’t match your profiles. Update them.' },
+  { key: 'other-accounts', text: 'List all your Activision accounts under Other accounts.' },
+  { key: 'questions', text: 'Answer every yes/no question under Player details.' },
+  { key: 'wrong-division', text: 'Your entries don’t fit the division you picked. Choose the division that matches your rank.' },
+  { key: 'link-private', text: 'One of your links is private or broken. Make it public or upload a screenshot.' },
+];
+
+// reasons: [{ key, season }] (season = a season row id). seasons: [{ id, title_id, label }].
+// Returns the exact message the player sees, or null if nothing valid was picked. Callers enforce the 500-character limit.
+export function sendBackMessage(reasons, seasons, checkTitle) {
+  const lines = [];
+  for (const r of (Array.isArray(reasons) ? reasons : []).slice(0, 12)) {
+    const def = SEND_BACK.find(x => x.key === r?.key);
+    if (!def) continue;
+    let who = '';
+    if (def.season) {
+      const s = (seasons || []).find(x => x.id === r.season);
+      if (!s) continue;
+      who = (s.title_id && s.title_id !== checkTitle ? String(s.title_id).toUpperCase() + ' ' : '') + (String(s.label || '').trim() || 'Unnamed season') + ': ';
+    }
+    const line = '• ' + who + def.text;
+    if (!lines.includes(line)) lines.push(line);
+  }
+  return lines.length ? 'Please fix the following, then send again:\n' + lines.join('\n') : null;
+}
+
 // Shown to players before they send. Bump the version when the wording changes.
 export const DECLARATION = {
   version: '2026-12-v1',

@@ -1,5 +1,5 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION } from './rankverify.js';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -556,13 +556,46 @@ function viewEditor(check, seasons, mode) {
     });
     actions.push(submitBtn, saveBtn);
     if (check?.status === 'awaiting_staff' && check.source === 'player') {
-      const msg = el('textarea', { maxlength: 500, placeholder: 'What the player needs to fix (they will see this)' });
+      // Send back: staff pick pre-worded findings (per season or for the whole submission); no free text.
+      const picked = [];
+      const seasonRows = () => m.rows.filter(r => r.id && !blank(r));
+      const forMsg = () => seasonRows().map(r => ({ id: r.id, title_id: r.title_id, label: r.label }));
+      const seasonSel = el('select', { 'aria-label': 'Season', style: 'width:auto' });
+      const reasonSel = el('select', { 'aria-label': 'Finding', style: 'flex:1;min-width:220px' });
+      const chosen = el('ul', { class: 'flags' });
+      const backPreview = el('p', { class: 'small muted', style: 'white-space:pre-line' });
+      const fillReasons = () => reasonSel.replaceChildren(el('option', { value: '' }, 'Choose a finding…'),
+        ...SEND_BACK.filter(x => !!x.season === !!seasonSel.value).map(x => el('option', { value: x.key }, x.text)));
+      seasonSel.replaceChildren(el('option', { value: '' }, 'Whole submission'), ...seasonRows().map(r => el('option', { value: r.id }, seasonName(r, checkTitle))));
+      seasonSel.onchange = fillReasons;
+      const drawBack = () => {
+        chosen.replaceChildren(...picked.map((p, i) => {
+          const d = SEND_BACK.find(x => x.key === p.key), r = m.rows.find(x => x.id === p.season);
+          return el('li', {}, (r ? seasonName(r, checkTitle) + ': ' : '') + d.text, ' ',
+            el('button', { class: 'ghost', 'aria-label': 'Remove this finding', onclick: () => { picked.splice(i, 1); drawBack(); } }, 'Remove'));
+        }));
+        const text = sendBackMessage(picked, forMsg(), checkTitle);
+        backPreview.textContent = text ? `The player will see:\n${text}\n\n${text.length} of 500 characters` : 'Add at least one finding. The player sees only the findings you pick.';
+        backPreview.className = 'small ' + (text && text.length > 500 ? 'bad' : 'muted');
+      };
+      const addBtn = el('button', { class: 'ghost', onclick: () => {
+        if (!reasonSel.value) { toast('Choose a finding first.', true); return; }
+        if (!picked.some(p => p.key === reasonSel.value && (p.season || '') === seasonSel.value)) picked.push({ key: reasonSel.value, season: seasonSel.value || null });
+        reasonSel.value = ''; drawBack();
+      } }, 'Add finding');
+      fillReasons(); drawBack();
       const back = el('button', { class: 'ghost' }, 'Send back to player');
       back.onclick = () => busy(back, async () => {
-        if (!msg.value.trim()) throw new Error('Tell the player what to fix.');
-        await save(); await api('return', { check_id: m.id, message: msg.value }); toast('Sent back to the player.'); location.hash = '#checks';
+        const text = sendBackMessage(picked, forMsg(), checkTitle);
+        if (!text) throw new Error('Add at least one finding for the player to fix.');
+        if (text.length > 500) throw new Error('Too many findings for one message. Remove some; you can send it back again later.');
+        await save(); await api('return', { check_id: m.id, reasons: picked }); toast('Sent back to the player.'); location.hash = '#checks';
       });
-      actions.push(el('div', { style: 'flex-basis:100%' }, el('label', {}, 'Message to player', msg)), back);
+      actions.push(el('div', { style: 'flex-basis:100%' },
+        el('h3', {}, 'Send back to player'),
+        el('p', { class: 'small muted' }, 'Pick a season (or Whole submission), then the finding, then Add finding. Repeat for each problem. Players only see these pre-written findings.'),
+        el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center' }, seasonSel, reasonSel, addBtn),
+        chosen, backPreview), back);
     }
     if (m.id && check?.source === 'staff') {
       const delBtn = el('button', { class: 'danger' }, 'Delete draft');
@@ -600,7 +633,7 @@ function viewEditor(check, seasons, mode) {
   }
 
   const banner = check?.player_message && (check.status === 'player_draft' || (staff && check.status === 'awaiting_staff'))
-    ? el('p', { class: 'warn' }, (staff ? 'Last message to player: ' : 'Staff asked for changes: '), check.player_message)
+    ? el('p', { class: 'warn', style: 'white-space:pre-line' }, (staff ? 'Last message to player:\n' : 'Staff asked for changes:\n'), check.player_message)
     : check?.decision_note && check.status === 'draft' ? el('p', { class: 'warn small' }, `Reopened by an admin: ${check.decision_note}`) : null;
 
   const playerField = staff && !m.id
