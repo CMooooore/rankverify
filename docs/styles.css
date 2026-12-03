@@ -57,7 +57,7 @@ ul.flags li{margin:4px 0;font-size:15px}
 .season .wide{grid-column:1/-2}
 .season .stamp{grid-column:1/-1;font-size:13px;color:var(--mute)}
 .season .vcell{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:15px}
-.season .rm{width:44px;padding:0;font-size:20px;color:var(--bad);background:transparent;border-color:var(--line)}
+.season .rm{width:auto;padding:0 12px;font-size:15px;color:var(--bad);background:transparent;border-color:var(--line);white-space:nowrap}
 .list{display:grid;gap:8px}
 .row{display:grid;grid-template-columns:minmax(0,1.4fr) auto minmax(0,1fr) auto;gap:10px;align-items:center;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--panel);text-decoration:none;color:var(--ink)}
 .row:hover{border-color:var(--acc)}

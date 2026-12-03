@@ -435,7 +435,7 @@ function viewEditor(check, seasons, mode) {
         el('label', {}, 'Wins', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.wins ?? '', oninput: on('wins', intOrNull) })),
         el('label', {}, 'Losses', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.losses ?? '', oninput: on('losses', intOrNull) })),
         el('label', {}, 'Overall K/D', el('input', { type: 'number', min: 0, max: 20, step: 0.01, inputmode: 'decimal', placeholder: '1.05', value: r.kd ?? '', oninput: on('kd', v => v === '' ? null : Number(v)) })),
-        el('button', { class: 'rm', 'aria-label': 'Remove season ' + (i + 1), onclick: () => { if (r.id) m.removed.push(r.id); m.rows.splice(i, 1); dirty(); drawSeasons(); } }, '×'),
+        el('button', { class: 'rm', 'aria-label': 'Remove season ' + (i + 1), onclick: () => { if (!r.id && !r.label && r.wins == null || confirm('Remove this season?')) { if (r.id) m.removed.push(r.id); m.rows.splice(i, 1); dirty(); drawSeasons(); } } }, '× Remove'),
         el('label', { class: 'wide' }, 'Proof link (Twitch clip, YouTube, Discord message)',
           el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: on('evidence_url', v => v.trim()) })),
         staff ? el('label', { class: 'vcell' }, el('input', { type: 'checkbox', checked: r.verified, onchange: on('verified') }), 'Verified') : el('span'),
