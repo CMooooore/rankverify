@@ -43,6 +43,15 @@ const isCount = x => Number.isInteger(x) && x >= 0;
 const num = v => (v === '' || v == null) ? NaN : Number(v);
 const money = n => '$' + Number(n).toLocaleString('en-US');
 
+function seasonGaps(x, ranks) {
+  const gaps = [];
+  if (!String(x.label ?? '').trim()) gaps.push('season name');
+  if (!x.rank || x.rank === 'Unknown' || (ranks && !ranks.includes(x.rank))) gaps.push('peak rank');
+  if (!isCount(x.w) || !isCount(x.l)) gaps.push('W/L');
+  if (!x.proof) gaps.push('proof (link or screenshot)');
+  return gaps;
+}
+
 function assess(input, g) {
   const s = withDefaults(input.settings);
   const r = s.rules[g] || {};
@@ -51,10 +60,10 @@ function assess(input, g) {
   const title = input.title || '';
   const name = divName(s, g);
   const flags = [], hardReasons = [], capped = g !== 'A';
-  const all = (input.seasons || []).map(x => ({ ...x, title: x.title || title, policy: seasonPolicy(x, s, title) }));
-  const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || '(unlabelled)');
+  const all = (input.seasons || []).map((x, i) => ({ ...x, _n: i + 1, title: x.title || title, policy: seasonPolicy(x, s, title) }));
+  const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || `Season row ${x._n} (no name)`);
   const count = all.filter(x => x.policy === 'Count');
-  const valid = x => !!x.label && !!x.verified && x.rank !== 'Unknown' && (x.policy !== 'Count' || ranks.includes(x.rank)) && isCount(x.w) && isCount(x.l);
+  const valid = x => !!x.verified && !seasonGaps(x, x.policy === 'Count' ? ranks : null).length;
   const known = count.filter(x => x.label && x.verified && ranks.indexOf(x.rank) > 0);
   const capIdx = capped ? ranks.indexOf(s['cap' + g]) : ranks.length;
   const capOK = !capped || capIdx > 0;
@@ -70,12 +79,23 @@ function assess(input, g) {
   const keys = all.map(x => fullKey(x.title, x.label));
   if (new Set(keys).size !== keys.length) flags.push('Duplicate season labels need reconciling.');
   const needsRanked = capped || all.length > 0;
-  if (needsRanked && (!count.length || all.some(x => x.policy !== 'History only' && !valid(x)))) flags.push('Missing or unverified ranked evidence.');
-  if (capped && qual < minS) flags.push(`Insufficient qualifying seasons: ${qual} of ${minS}${minimum > 1 ? `; each needs at least ${minimum} verified games` : ''}.`);
+  if (needsRanked && !count.length) flags.push(all.length ? 'None of the listed seasons count under this league’s policy; add the counted seasons.' : 'No ranked seasons listed.');
+  for (const x of all) {
+    if (x.policy === 'History only') continue;
+    const miss = seasonGaps(x, x.policy === 'Count' ? ranks : null);
+    if (!x.verified) miss.push('staff verification');
+    if (miss.length) flags.push(`${label(x)}: missing ${miss.join(', ')}.`);
+  }
+  if (capped && qual < minS) {
+    flags.push(`Insufficient qualifying seasons: ${qual} of ${minS}${minimum > 1 ? ` with ${minimum}+ verified games each` : ''}.`);
+    for (const x of count) if (valid(x) && x.w + x.l < minimum) flags.push(`${label(x)}: ${x.w + x.l} verified games; ${name} needs ${minimum} per qualifying season.`);
+  }
   if (capped && combinedMin > 0 && combined < combinedMin) flags.push(`Only ${combined} verified ranked games across counted seasons; ${name} needs ${combinedMin}.`);
   for (const x of all) {
     const n = isCount(x.w) && isCount(x.l) ? x.w + x.l : 0;
-    if (thrOK && x.policy !== 'History only' && valid(x) && n >= 30 && 100 * x.w / n >= thr) flags.push(`${label(x)}: elevated win rate (${(100 * x.w / n).toFixed(1)}%); review opposition and performance.`);
+    const rate = n ? 100 * x.w / n : 0;
+    if (n >= 10 && rate >= 97) flags.push(`${label(x)}: near-perfect record (${x.w}–${x.l}, ${rate.toFixed(1)}%); check for a boosted or shared account, or a mistyped W/L.`);
+    else if (thrOK && n >= 30 && rate >= thr) flags.push(`${label(x)}: elevated win rate (${rate.toFixed(1)}%); review opposition and performance.`);
     const kdMax = num(s.kdReview);
     if (kdMax > 0 && x.policy !== 'History only' && x.verified && Number.isFinite(num(x.kd)) && num(x.kd) >= kdMax) flags.push(`${label(x)}: high K/D (${Number(x.kd).toFixed(2)}); review against the division.`);
     if (capped && capOK && x.policy !== 'Count' && x.verified && ranks.indexOf(x.rank) > capIdx)
@@ -118,7 +138,7 @@ function assess(input, g) {
   if (bad.length) flags.push('Invalid policy settings: ' + bad.join(', ') + '.');
 
   const hard = hardReasons.length > 0;
-  return { decision: hard ? 'Ineligible' : flags.length ? 'Manual review' : 'Preliminary pass', peak: ranks[peak], qual, combined, flags: [...hardReasons, ...flags] };
+  return { decision: hard ? 'Ineligible' : flags.length ? 'Manual review' : 'Preliminary pass', peak: ranks[peak], qual, combined, minS: capped ? minS : null, minGames: capped ? minimum : null, flags: [...hardReasons, ...flags] };
 }
 
 function assessAll(input) {
@@ -127,7 +147,7 @@ function assessAll(input) {
 
 function totals(input) {
   const title = input.title || '';
-  const v = (input.seasons || []).filter(x => seasonPolicy({ ...x, title: x.title || title }, input.settings, title) === 'Count' && x.verified && isCount(x.w) && isCount(x.l));
+  const v = (input.seasons || []).filter(x => seasonPolicy({ ...x, title: x.title || title }, input.settings, title) === 'Count' && x.verified && x.proof && String(x.label ?? '').trim() && isCount(x.w) && isCount(x.l));
   const w = v.reduce((n, x) => n + x.w, 0), l = v.reduce((n, x) => n + x.l, 0);
   return { w, l, rate: w + l ? (100 * w / (w + l)).toFixed(1) + '%' : 'Unknown' };
 }
@@ -289,20 +309,29 @@ const link = (id: string) => SITE_URL ? `<${SITE_URL}/#check-${id}>` : '';
 const isStaff = (a: { access: string } | null) => a?.access === 'staff' || a?.access === 'admin';
 const text = (v: unknown, max = 500) => String(v ?? '').trim().slice(0, max) || null;
 
+// Screenshots for one season are saved as <time>--season-<season id>--<name>.
+async function proofFiles(c: any): Promise<string[]> {
+  const { data, error } = await db.storage.from('evidence').list(`${c.league_id}/${c.id}`, { limit: 1000 });
+  if (error) throw error;
+  return (data ?? []).map((f: any) => String(f.name));
+}
+const hasProof = (r: any, files: string[]) => !!r.evidence_url || files.some(n => n.includes(`--season-${r.id}--`));
+
 async function submit(user: any, body: any) {
   const c = await loadCheck(body.check_id);
   const who = await accessFor(user.id, c.league_id);
   if (!isStaff(who)) throw new HttpError(403, 'You are not staff in this league.');
   if (c.status !== 'draft' && c.status !== 'awaiting_staff') throw new HttpError(409, 'This check was already submitted.');
-  const [{ data: lg }, { data: rows }, { data: title }] = await Promise.all([
+  const [{ data: lg }, { data: rows }, { data: title }, files] = await Promise.all([
     db.from('leagues').select('name,settings').eq('id', c.league_id).single(),
     db.from('check_seasons').select('*').eq('check_id', c.id).order('position'),
     db.from('titles').select('ranks').eq('id', c.title_id).single(),
+    proofFiles(c),
   ]);
   const input = {
     player: c.player_tag, title: c.title_id, ranks: title?.ranks, settings: lg?.settings ?? {},
     extras: { ...(c.extras ?? {}), verified: !!c.extras_verified },
-    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd == null ? null : Number(r.kd), verified: r.verified })),
+    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd == null ? null : Number(r.kd), verified: r.verified, proof: hasProof(r, files) })),
   };
   const result = assess(input, c.requested_group);
   const assessment = { ...result, totals: totals(input), divisions: assessAll(input), settings: input.settings, computed_at: new Date().toISOString() };
@@ -330,8 +359,11 @@ async function decide(user: any, body: any) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(review) || !(t > Date.now() - 86400000) || t > Date.now() + 180 * 86400000) throw new HttpError(400, 'Pick a review date within the next 6 months.');
   }
   const note = text(body.note);
-  const check = await transition(c.id, user.id, ['passed', 'needs_signoff', 'final'], 'final', null, decision, note, text(body.message), review);
   const auto = c.assessment?.decision;
+  // A note is optional only when an admin confirms a clean screening result the first time.
+  const clean = c.status !== 'final' && ((auto === 'Preliminary pass' && decision === 'Eligible') || (auto === 'Ineligible' && decision === 'Ineligible'));
+  if (!clean && !note) throw new HttpError(400, 'Add an internal note explaining this decision. Only a clean pass or a clean Ineligible result can be confirmed without one.');
+  const check = await transition(c.id, user.id, ['passed', 'needs_signoff', 'final'], 'final', null, decision, note, text(body.message), review);
   const { data: lgs } = await db.from('leagues').select('settings').eq('id', c.league_id).single();
   await post(c.league_id, [
     `${md(who.name)} signed off **${md(c.player_tag)}** (${md(divName(lgs?.settings, c.requested_group))}): **${decision}**${review ? ` until review on ${review}` : ''}` +
@@ -370,8 +402,14 @@ async function playerSend(user: any, body: any) {
   const { data: owner } = await db.from('players').select('user_id').eq('id', c.player_id).maybeSingle();
   if (!who || owner?.user_id !== user.id) throw new HttpError(403, 'This is not your submission.');
   if (c.status !== 'player_draft') throw new HttpError(409, 'Already sent to staff.');
-  const { count } = await db.from('check_seasons').select('id', { count: 'exact', head: true }).eq('check_id', c.id);
-  if (!count) throw new HttpError(400, 'Add at least one season before sending.');
+  const { data: rows } = await db.from('check_seasons').select('id,label,peak_rank,wins,losses,evidence_url').eq('check_id', c.id).order('position');
+  const files = await proofFiles(c);
+  if (!rows?.length && !c.extras?.noHistory) throw new HttpError(400, 'Add at least one season, or tick "I have no ranked history to show".');
+  const gaps = (rows ?? []).map((r: any, i: number) => {
+    const miss = seasonGaps({ label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, proof: hasProof(r, files) }, null);
+    return miss.length ? `${String(r.label || '').trim() || 'Season ' + (i + 1)}: add ${miss.join(', ')}.` : null;
+  }).filter(Boolean);
+  if (gaps.length) throw new HttpError(400, gaps.slice(0, 3).join(' '));
   const { data: lg } = await db.from('leagues').select('name,settings').eq('id', c.league_id).single();
   const check = await transition(c.id, user.id, ['player_draft'], 'awaiting_staff', null, null, null);
   await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests ${md(divName(lg?.settings, c.requested_group))}. Waiting for staff review.`, link(c.id)]);
