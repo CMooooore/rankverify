@@ -1,4 +1,5 @@
-import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+// Pinned to an exact version so a changed copy on the CDN can't slip in. Update deliberately.
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm';
 import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
@@ -9,6 +10,14 @@ const S = { user: null, name: '', leagues: [], league: null, titles: {}, members
 const STATUS = { player_draft: 'Player drafting', awaiting_staff: 'Awaiting staff', draft: 'Staff draft', passed: 'Passed screening', needs_signoff: 'Needs sign-off', final: 'Final' };
 const PLAYER_STATUS = { player_draft: 'Not sent yet', awaiting_staff: 'With staff', draft: 'With staff', passed: 'In review', needs_signoff: 'In review', final: 'Decided' };
 const MAX_FILE = 50 * 1024 * 1024;
+const MAX_FILES = 20; // per submission; the database enforces the same limit
+async function filesLeft(prefix) {
+  const { data } = await sb.storage.from('evidence').list(prefix, { limit: 1000 });
+  return MAX_FILES - (data || []).filter(f => f.id).length;
+}
+const uploadError = (f, error) => /row-level security|violates|unauthorized|403/i.test(error.message)
+  ? `${f.name}: upload refused. Each submission holds up to ${MAX_FILES} files, and files can only be added while it's being edited.`
+  : `${f.name}: ${error.message}`;
 
 // ---------- small helpers ----------
 function el(tag, props, ...kids) {
@@ -458,12 +467,14 @@ function viewEditor(check, seasons, mode) {
     const input = el('input', { type: 'file', accept: 'image/*,video/*', multiple: true, class: 'vh', id: 'sp-' + r.id });
     input.onchange = async () => {
       const list = [...input.files]; input.value = '';
+      let left = await filesLeft(`${m.league_id}/${m.id}`);
       for (const f of list) {
+        if (left <= 0) { toast(`This submission already has ${MAX_FILES} files. Delete some, or use a Twitch/YouTube link.`, true); break; }
         if (f.size > MAX_FILE) { toast(`${f.name} is over 50 MB. Trim the video or share a link instead.`, true); continue; }
         status.textContent = 'Uploading…';
         const safe = f.name.replace(/[^\w.-]+/g, '_').slice(-80) || 'file';
         const { error } = await sb.storage.from('evidence').upload(`${m.league_id}/${m.id}/${Date.now()}--season-${r.id}--${safe}`, f, { contentType: f.type || undefined, upsert: false });
-        if (error) toast(`${f.name}: ${error.message}`, true);
+        if (error) toast(uploadError(f, error), true); else left--;
       }
       await loadFiles().catch(e => toast(e.message, true));
       filesBox?.reload?.(); drawSeasons();
@@ -740,12 +751,14 @@ function filesBlock(c, editable, hooks = {}) {
     const status = el('span', { class: 'small muted' });
     input.onchange = async () => {
       const list = [...input.files]; input.value = '';
+      let left = await filesLeft(prefix);
       for (const [i, f] of list.entries()) {
+        if (left <= 0) { toast(`This submission already has ${MAX_FILES} files. Delete some, or use a Twitch/YouTube link.`, true); break; }
         if (f.size > MAX_FILE) { toast(`${f.name} is over 50 MB. Trim the video or share a link instead.`, true); continue; }
         status.textContent = `Uploading ${i + 1} of ${list.length}…`;
         const safe = f.name.replace(/[^\w.-]+/g, '_').slice(-80) || 'file';
         const { error } = await sb.storage.from('evidence').upload(`${prefix}/${Date.now()}-${safe}`, f, { contentType: f.type || undefined, upsert: false });
-        if (error) toast(`${f.name}: ${error.message}`, true);
+        if (error) toast(uploadError(f, error), true); else left--;
       }
       status.textContent = '';
       await load().catch(e => toast(e.message, true));

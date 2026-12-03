@@ -53,7 +53,8 @@ Allow about an hour. Steps 1–3 and 7 work fine on a phone. Steps 4–6 involve
 In the SQL Editor, run these in order (each once):
 1. `supabase/update-2.sql`: per-season K/D, player details (CMG, FACEIT, Pro Points, yes/no questions), Provisional decisions and the public Requirements page.
 2. `supabase/blacksite-first-season.sql`: Blacksite counts BO7 seasons, with BO7 S4 review-only.
-3. `supabase/focus-season1.sql`: **only after FOCUS is added in `leagues.sql`**. Sets Open / Uppers / Lowers, their restrictions and the Season 1 announcement.
+3. `supabase/update-3.sql`: caps uploads at 20 files per submission.
+4. `supabase/focus-season1.sql`: **only after FOCUS is added in `leagues.sql`**. Sets Open / Uppers / Lowers, their restrictions and the Season 1 announcement.
 
 ### 4. Create the Discord application
 
