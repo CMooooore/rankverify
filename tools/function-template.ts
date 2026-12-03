@@ -139,20 +139,29 @@ const link = (id: string) => SITE_URL ? `<${SITE_URL}/#check-${id}>` : '';
 const isStaff = (a: { access: string } | null) => a?.access === 'staff' || a?.access === 'admin';
 const text = (v: unknown, max = 500) => String(v ?? '').trim().slice(0, max) || null;
 
+// Screenshots for one season are saved as <time>--season-<season id>--<name>.
+async function proofFiles(c: any): Promise<string[]> {
+  const { data, error } = await db.storage.from('evidence').list(`${c.league_id}/${c.id}`, { limit: 1000 });
+  if (error) throw error;
+  return (data ?? []).map((f: any) => String(f.name));
+}
+const hasProof = (r: any, files: string[]) => !!r.evidence_url || files.some(n => n.includes(`--season-${r.id}--`));
+
 async function submit(user: any, body: any) {
   const c = await loadCheck(body.check_id);
   const who = await accessFor(user.id, c.league_id);
   if (!isStaff(who)) throw new HttpError(403, 'You are not staff in this league.');
   if (c.status !== 'draft' && c.status !== 'awaiting_staff') throw new HttpError(409, 'This check was already submitted.');
-  const [{ data: lg }, { data: rows }, { data: title }] = await Promise.all([
+  const [{ data: lg }, { data: rows }, { data: title }, files] = await Promise.all([
     db.from('leagues').select('name,settings').eq('id', c.league_id).single(),
     db.from('check_seasons').select('*').eq('check_id', c.id).order('position'),
     db.from('titles').select('ranks').eq('id', c.title_id).single(),
+    proofFiles(c),
   ]);
   const input = {
     player: c.player_tag, title: c.title_id, ranks: title?.ranks, settings: lg?.settings ?? {},
     extras: { ...(c.extras ?? {}), verified: !!c.extras_verified },
-    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd == null ? null : Number(r.kd), verified: r.verified })),
+    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd == null ? null : Number(r.kd), verified: r.verified, proof: hasProof(r, files) })),
   };
   const result = assess(input, c.requested_group);
   const assessment = { ...result, totals: totals(input), divisions: assessAll(input), settings: input.settings, computed_at: new Date().toISOString() };
@@ -180,8 +189,11 @@ async function decide(user: any, body: any) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(review) || !(t > Date.now() - 86400000) || t > Date.now() + 180 * 86400000) throw new HttpError(400, 'Pick a review date within the next 6 months.');
   }
   const note = text(body.note);
-  const check = await transition(c.id, user.id, ['passed', 'needs_signoff', 'final'], 'final', null, decision, note, text(body.message), review);
   const auto = c.assessment?.decision;
+  // A note is optional only when an admin confirms a clean screening result the first time.
+  const clean = c.status !== 'final' && ((auto === 'Preliminary pass' && decision === 'Eligible') || (auto === 'Ineligible' && decision === 'Ineligible'));
+  if (!clean && !note) throw new HttpError(400, 'Add an internal note explaining this decision. Only a clean pass or a clean Ineligible result can be confirmed without one.');
+  const check = await transition(c.id, user.id, ['passed', 'needs_signoff', 'final'], 'final', null, decision, note, text(body.message), review);
   const { data: lgs } = await db.from('leagues').select('settings').eq('id', c.league_id).single();
   await post(c.league_id, [
     `${md(who.name)} signed off **${md(c.player_tag)}** (${md(divName(lgs?.settings, c.requested_group))}): **${decision}**${review ? ` until review on ${review}` : ''}` +
@@ -220,8 +232,14 @@ async function playerSend(user: any, body: any) {
   const { data: owner } = await db.from('players').select('user_id').eq('id', c.player_id).maybeSingle();
   if (!who || owner?.user_id !== user.id) throw new HttpError(403, 'This is not your submission.');
   if (c.status !== 'player_draft') throw new HttpError(409, 'Already sent to staff.');
-  const { count } = await db.from('check_seasons').select('id', { count: 'exact', head: true }).eq('check_id', c.id);
-  if (!count) throw new HttpError(400, 'Add at least one season before sending.');
+  const { data: rows } = await db.from('check_seasons').select('id,label,peak_rank,wins,losses,evidence_url').eq('check_id', c.id).order('position');
+  const files = await proofFiles(c);
+  if (!rows?.length && !c.extras?.noHistory) throw new HttpError(400, 'Add at least one season, or tick "I have no ranked history to show".');
+  const gaps = (rows ?? []).map((r: any, i: number) => {
+    const miss = seasonGaps({ label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, proof: hasProof(r, files) }, null);
+    return miss.length ? `${String(r.label || '').trim() || 'Season ' + (i + 1)}: add ${miss.join(', ')}.` : null;
+  }).filter(Boolean);
+  if (gaps.length) throw new HttpError(400, gaps.slice(0, 3).join(' '));
   const { data: lg } = await db.from('leagues').select('name,settings').eq('id', c.league_id).single();
   const check = await transition(c.id, user.id, ['player_draft'], 'awaiting_staff', null, null, null);
   await post(c.league_id, [`**${md(lg?.name)}** · New player submission: **${md(c.player_tag)}** (${c.title_id.toUpperCase()}) requests ${md(divName(lg?.settings, c.requested_group))}. Waiting for staff review.`, link(c.id)]);
