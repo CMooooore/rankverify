@@ -47,7 +47,19 @@ const isCount = x => Number.isInteger(x) && x >= 0;
 const num = v => (v === '' || v == null) ? NaN : Number(v);
 const money = n => '$' + Number(n).toLocaleString('en-US');
 
-// input: { player, title, ranks, settings, extras, seasons: [{ title, label, rank, w, l, kd, verified }] }
+// What a season still needs before it can count: a name, a peak rank, W/L and proof.
+// ranks: pass the title's rank list to also check the rank belongs to that title.
+export function seasonGaps(x, ranks) {
+  const gaps = [];
+  if (!String(x.label ?? '').trim()) gaps.push('season name');
+  if (!x.rank || x.rank === 'Unknown' || (ranks && !ranks.includes(x.rank))) gaps.push('peak rank');
+  if (!isCount(x.w) || !isCount(x.l)) gaps.push('W/L');
+  if (!x.proof) gaps.push('proof (link or screenshot)');
+  return gaps;
+}
+
+// input: { player, title, ranks, settings, extras, seasons: [{ title, label, rank, w, l, kd, verified, proof }] }
+// proof: the season has a proof link or a screenshot attached to that season.
 // extras: player details plus `verified` (staff confirmed them).
 export function assess(input, g) {
   const s = withDefaults(input.settings);
@@ -57,10 +69,10 @@ export function assess(input, g) {
   const title = input.title || '';
   const name = divName(s, g);
   const flags = [], hardReasons = [], capped = g !== 'A';
-  const all = (input.seasons || []).map(x => ({ ...x, title: x.title || title, policy: seasonPolicy(x, s, title) }));
-  const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || '(unlabelled)');
+  const all = (input.seasons || []).map((x, i) => ({ ...x, _n: i + 1, title: x.title || title, policy: seasonPolicy(x, s, title) }));
+  const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || `Season row ${x._n} (no name)`);
   const count = all.filter(x => x.policy === 'Count');
-  const valid = x => !!x.label && !!x.verified && x.rank !== 'Unknown' && (x.policy !== 'Count' || ranks.includes(x.rank)) && isCount(x.w) && isCount(x.l);
+  const valid = x => !!x.verified && !seasonGaps(x, x.policy === 'Count' ? ranks : null).length;
   const known = count.filter(x => x.label && x.verified && ranks.indexOf(x.rank) > 0);
   const capIdx = capped ? ranks.indexOf(s['cap' + g]) : ranks.length;
   const capOK = !capped || capIdx > 0;
@@ -76,12 +88,23 @@ export function assess(input, g) {
   const keys = all.map(x => fullKey(x.title, x.label));
   if (new Set(keys).size !== keys.length) flags.push('Duplicate season labels need reconciling.');
   const needsRanked = capped || all.length > 0;
-  if (needsRanked && (!count.length || all.some(x => x.policy !== 'History only' && !valid(x)))) flags.push('Missing or unverified ranked evidence.');
-  if (capped && qual < minS) flags.push(`Insufficient qualifying seasons: ${qual} of ${minS}${minimum > 1 ? `; each needs at least ${minimum} verified games` : ''}.`);
+  if (needsRanked && !count.length) flags.push(all.length ? 'None of the listed seasons count under this league’s policy; add the counted seasons.' : 'No ranked seasons listed.');
+  for (const x of all) {
+    if (x.policy === 'History only') continue;
+    const miss = seasonGaps(x, x.policy === 'Count' ? ranks : null);
+    if (!x.verified) miss.push('staff verification');
+    if (miss.length) flags.push(`${label(x)}: missing ${miss.join(', ')}.`);
+  }
+  if (capped && qual < minS) {
+    flags.push(`Insufficient qualifying seasons: ${qual} of ${minS}${minimum > 1 ? ` with ${minimum}+ verified games each` : ''}.`);
+    for (const x of count) if (valid(x) && x.w + x.l < minimum) flags.push(`${label(x)}: ${x.w + x.l} verified games; ${name} needs ${minimum} per qualifying season.`);
+  }
   if (capped && combinedMin > 0 && combined < combinedMin) flags.push(`Only ${combined} verified ranked games across counted seasons; ${name} needs ${combinedMin}.`);
   for (const x of all) {
     const n = isCount(x.w) && isCount(x.l) ? x.w + x.l : 0;
-    if (thrOK && x.policy !== 'History only' && valid(x) && n >= 30 && 100 * x.w / n >= thr) flags.push(`${label(x)}: elevated win rate (${(100 * x.w / n).toFixed(1)}%); review opposition and performance.`);
+    const rate = n ? 100 * x.w / n : 0;
+    if (n >= 10 && rate >= 97) flags.push(`${label(x)}: near-perfect record (${x.w}–${x.l}, ${rate.toFixed(1)}%); check for a boosted or shared account, or a mistyped W/L.`);
+    else if (thrOK && n >= 30 && rate >= thr) flags.push(`${label(x)}: elevated win rate (${rate.toFixed(1)}%); review opposition and performance.`);
     const kdMax = num(s.kdReview);
     if (kdMax > 0 && x.policy !== 'History only' && x.verified && Number.isFinite(num(x.kd)) && num(x.kd) >= kdMax) flags.push(`${label(x)}: high K/D (${Number(x.kd).toFixed(2)}); review against the division.`);
     if (capped && capOK && x.policy !== 'Count' && x.verified && ranks.indexOf(x.rank) > capIdx)
@@ -124,7 +147,7 @@ export function assess(input, g) {
   if (bad.length) flags.push('Invalid policy settings: ' + bad.join(', ') + '.');
 
   const hard = hardReasons.length > 0;
-  return { decision: hard ? 'Ineligible' : flags.length ? 'Manual review' : 'Preliminary pass', peak: ranks[peak], qual, combined, flags: [...hardReasons, ...flags] };
+  return { decision: hard ? 'Ineligible' : flags.length ? 'Manual review' : 'Preliminary pass', peak: ranks[peak], qual, combined, minS: capped ? minS : null, minGames: capped ? minimum : null, flags: [...hardReasons, ...flags] };
 }
 
 export function assessAll(input) {
@@ -133,7 +156,7 @@ export function assessAll(input) {
 
 export function totals(input) {
   const title = input.title || '';
-  const v = (input.seasons || []).filter(x => seasonPolicy({ ...x, title: x.title || title }, input.settings, title) === 'Count' && x.verified && isCount(x.w) && isCount(x.l));
+  const v = (input.seasons || []).filter(x => seasonPolicy({ ...x, title: x.title || title }, input.settings, title) === 'Count' && x.verified && x.proof && String(x.label ?? '').trim() && isCount(x.w) && isCount(x.l));
   const w = v.reduce((n, x) => n + x.w, 0), l = v.reduce((n, x) => n + x.l, 0);
   return { w, l, rate: w + l ? (100 * w / (w + l)).toFixed(1) + '%' : 'Unknown' };
 }

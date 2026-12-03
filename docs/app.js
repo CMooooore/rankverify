@@ -1,5 +1,5 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements } from './rankverify.js';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -40,6 +40,14 @@ const dn = (g, settings) => divName(settings || league()?.settings, g);
 const decisionTone = d => d === 'Eligible' ? 'good' : d === 'Provisional' ? 'warn' : 'bad';
 const seasonName = (s, checkTitle) => (s.title_id && s.title_id !== checkTitle ? String(s.title_id).toUpperCase() + ' ' : '') + (s.label || '(unlabelled)');
 const tone = d => d === 'Ineligible' ? 'bad' : d === 'Manual review' ? 'warn' : 'good';
+// Screenshots tied to one season are saved as <time>--season-<season id>--<name>.
+const seasonOfFile = n => (String(n).match(/--season-([0-9a-f-]{36})--/i) || [])[1] || null;
+const fileLabel = n => String(n).replace(/^\d+-+(season-[0-9a-f-]{36}--)?/i, '');
+const progress = (r, g, settings) => {
+  if (g === 'A') return 'N/A';
+  const s = withDefaults(settings), need = r.minS ?? s.minS, games = r.minGames ?? Number(s['min' + g]);
+  return `${r.qual} of ${need} season${need == 1 ? '' : 's'}${games > 1 ? ` with ${games}+ games` : ''}`;
+};
 const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } } };
 let toastTimer;
 function toast(msg, err) {
@@ -229,7 +237,7 @@ async function route() {
 // ---------- assessment panel ----------
 function assessmentPanel(r, g, title, sub, settings) {
   const m = [['Verified counted peak', r.peak], ['Counted matches', r.totals.w + r.totals.l], ['Win rate', r.totals.rate],
-    ['Qualifying seasons', g === 'A' ? 'N/A' : `${r.qual} / ${r.minS ?? '—'}`]];
+    ['Qualifying seasons', progress(r, g, settings)]];
   return el('div', {},
     el('p', { class: 'small muted' }, title),
     el('p', { class: 'verdict ' + tone(r.decision) }, `${r.decision} — ${dn(g, settings)}`),
@@ -239,7 +247,7 @@ function assessmentPanel(r, g, title, sub, settings) {
     el('ul', { class: 'flags' }, r.flags.length ? r.flags.map(f => el('li', {}, f)) : el('li', { class: 'muted' }, 'No flags.')),
     el('h3', {}, 'All divisions'),
     el('div', { class: 'divs' }, ['C', 'B', 'A'].map(x => el('div', { class: x === g ? 'req' : '' },
-      el('span', {}, dn(x, settings) + (x === g ? ' (requested)' : '')), el('strong', { class: tone(r.divisions[x].decision) }, r.divisions[x].decision)))));
+      el('span', {}, dn(x, settings) + (x === g ? ' (requested)' : ''), x !== 'A' ? el('span', { class: 'small muted', style: 'display:block' }, progress(r.divisions[x], x, settings)) : null), el('strong', { class: tone(r.divisions[x].decision) }, r.divisions[x].decision)))));
 }
 
 // ---------- staff lists ----------
@@ -386,14 +394,22 @@ function viewEditor(check, seasons, mode) {
     extras: JSON.parse(JSON.stringify(check?.extras || {})), extrasVerified: !!check?.extras_verified,
     rows: seasons.length ? seasons.map(s => ({ ...s, evidence_url: s.evidence_url || '', _orig: JSON.stringify([s.title_id, s.label, s.peak_rank, s.wins, s.losses, s.kd ?? null, s.evidence_url || '']) }))
       : [blankRow(checkTitle), blankRow(checkTitle)],
-    removed: [],
+    removed: [], files: [],
   };
   store.set('rv-new-player', '');
+  const tagged = r => !!r.id && m.files.some(n => seasonOfFile(n) === r.id);
+  const proven = r => !!r.evidence_url || tagged(r);
+  const blank = r => !String(r.label || '').trim() && r.peak_rank === 'Unknown' && r.wins == null && r.losses == null && r.kd == null && !r.evidence_url && !tagged(r);
+  let filesBox = null;
+  const loadFiles = async () => {
+    if (!m.id) return;
+    m.files = (must(await sb.storage.from('evidence').list(`${m.league_id}/${m.id}`, { limit: 1000 })) || []).filter(f => f.id).map(f => f.name);
+  };
   const dirty = () => { S.dirty = true; };
   const preview = el('div');
   const seasonBox = el('div');
   const dupNote = el('p', { class: 'small' });
-  const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd, verified: r.verified });
+  const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd, verified: r.verified, proof: proven(r) });
   const origExtras = JSON.stringify(check?.extras || {});
   const reqTitle = el('h3', {}), reqBox = el('ul', { class: 'flags' }), stampExtras = el('span', { class: 'small muted' });
   const refresh = () => {
@@ -407,12 +423,32 @@ function viewEditor(check, seasons, mode) {
       r._badge.textContent = p; r._badge.className = 'badge' + (p !== 'Count' ? ' rev' : '');
     }
     if (!staff) return;
-    const input = { player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, extras: { ...m.extras, verified: m.extrasVerified }, seasons: m.rows.map(toInput) };
+    const input = { player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, extras: { ...m.extras, verified: m.extrasVerified }, seasons: m.rows.filter(r => !blank(r)).map(toInput) };
     const a = assess(input, m.requested_group);
     preview.replaceChildren(assessmentPanel({ ...a, minS: settings.minS, totals: totals(input), divisions: assessAll(input) }, m.requested_group,
       'Live preview', 'The official screening runs when you submit.', settings));
   };
   const intOrNull = v => v === '' ? null : Number(v);
+  // Per-season screenshot: the file name carries the season id, so screening knows which season it proves.
+  const seasonProof = r => {
+    const mine = m.files.filter(n => seasonOfFile(n) === r.id);
+    const status = el('span', { class: proven(r) ? 'muted' : 'warn' }, r.evidence_url ? 'Proof link added' : mine.length ? `${mine.length} screenshot${mine.length === 1 ? '' : 's'} attached` : 'No proof yet');
+    if (!r.id) return el('span', {}, status, el('span', { class: 'muted' }, ' · save the draft to attach a screenshot'));
+    const input = el('input', { type: 'file', accept: 'image/*,video/*', multiple: true, class: 'vh', id: 'sp-' + r.id });
+    input.onchange = async () => {
+      const list = [...input.files]; input.value = '';
+      for (const f of list) {
+        if (f.size > MAX_FILE) { toast(`${f.name} is over 50 MB. Trim the video or share a link instead.`, true); continue; }
+        status.textContent = 'Uploading…';
+        const safe = f.name.replace(/[^\w.-]+/g, '_').slice(-80) || 'file';
+        const { error } = await sb.storage.from('evidence').upload(`${m.league_id}/${m.id}/${Date.now()}--season-${r.id}--${safe}`, f, { contentType: f.type || undefined, upsert: false });
+        if (error) toast(`${f.name}: ${error.message}`, true);
+      }
+      await loadFiles().catch(e => toast(e.message, true));
+      filesBox?.reload?.(); drawSeasons();
+    };
+    return el('span', {}, status, ' ', input, el('label', { for: 'sp-' + r.id, class: 'btn ghost', style: 'display:inline-flex;padding:2px 8px' }, 'Attach screenshot'));
+  };
   const titleOpts = Object.values(S.titles).sort((a, b) => b.sort - a.sort).map(t => [t.id, t.id.toUpperCase()]);
   const drawSeasons = () => {
     seasonBox.replaceChildren(...m.rows.map((r, i) => {
@@ -438,8 +474,11 @@ function viewEditor(check, seasons, mode) {
         el('button', { class: 'rm', 'aria-label': 'Remove season ' + (i + 1), onclick: () => { if (!r.id && !r.label && r.wins == null || confirm('Remove this season?')) { if (r.id) m.removed.push(r.id); m.rows.splice(i, 1); dirty(); drawSeasons(); } } }, '× Remove'),
         el('label', { class: 'wide' }, 'Proof link (Twitch clip, YouTube, Discord message)',
           el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: on('evidence_url', v => v.trim()) })),
-        staff ? el('label', { class: 'vcell' }, el('input', { type: 'checkbox', checked: r.verified, onchange: on('verified') }), 'Verified') : el('span'),
-        el('div', { class: 'stamp' }, r._badge, ' ', note));
+        staff ? el('label', { class: 'vcell' }, el('input', { type: 'checkbox', checked: r.verified, onchange: e => {
+          if (e.target.checked && !proven(r)) { e.target.checked = false; toast(`Add a proof link or attach a screenshot to ${r.label.trim() || 'this season'} before ticking Verified.`, true); return; }
+          on('verified')(e);
+        } }), 'Verified') : el('span'),
+        el('div', { class: 'stamp' }, r._badge, ' ', note, ' · ', seasonProof(r)));
     }));
     refresh();
   };
@@ -449,6 +488,15 @@ function viewEditor(check, seasons, mode) {
     if (staff && !m.player_tag) throw new Error('Add the player’s Activision ID first.');
     for (const k of ['cmgUrl', 'faceitUrl']) if (m.extras[k] && !/^https:\/\/\S+$/i.test(m.extras[k])) throw new Error('Profile links must start with https://');
     for (const k of ['cmgLifetime', 'cmgTitle', 'proTitle', 'proLifetime']) if (m.extras[k] != null && !(Number.isFinite(m.extras[k]) && m.extras[k] >= 0)) throw new Error('Earnings and Pro Points must be 0 or more.');
+    // Empty season rows are dropped; every other row needs a name.
+    if (m.rows.some(blank)) {
+      for (const r of m.rows) if (blank(r) && r.id) m.removed.push(r.id);
+      m.rows = m.rows.filter(r => !blank(r));
+      drawSeasons();
+    }
+    const unnamed = m.rows.findIndex(r => !r.label.trim());
+    if (unnamed >= 0) throw new Error(`Season row ${unnamed + 1} needs a name, e.g. S2.`);
+    if (staff) for (const r of m.rows) if (r.verified && !proven(r)) throw new Error(`${r.label.trim()} is ticked Verified but has no proof link or screenshot.`);
     for (const r of m.rows) {
       if (r.evidence_url && !/^https:\/\/\S+$/i.test(r.evidence_url)) throw new Error(`Proof link for ${r.label || 'a season'} must start with https://`);
       for (const k of ['wins', 'losses']) if (r[k] != null && !(Number.isInteger(r[k]) && r[k] >= 0)) throw new Error(`${k} for ${r.label || 'a season'} must be a whole number.`);
@@ -506,7 +554,12 @@ function viewEditor(check, seasons, mode) {
   } else {
     const sendBtn = el('button', {}, 'Send to staff');
     sendBtn.onclick = () => busy(sendBtn, async () => {
-      if (!m.rows.length) throw new Error('Add at least one season.');
+      const rows = m.rows.filter(r => !blank(r));
+      if (!rows.length && !m.extras.noHistory) throw new Error('Add at least one season, or tick “I have no ranked history to show”.');
+      for (const [i, r] of rows.entries()) {
+        const gaps = seasonGaps(toInput(r), null);
+        if (gaps.length) throw new Error(`${r.label.trim() || 'Season row ' + (i + 1)}: add ${gaps.join(', ')}.${!r.id && gaps.some(g => g.startsWith('proof')) ? ' Save the draft first to attach a screenshot.' : ''}`);
+      }
       if (!confirm('Send to staff? You can’t edit it after this unless staff send it back.')) return;
       const id = await save(); await api('player_send', { check_id: id }); toast('Sent to staff.'); reopenAt(id);
     });
@@ -560,7 +613,9 @@ function viewEditor(check, seasons, mode) {
     el('ul', { class: 'flags' },
       el('li', {}, `List every ranked season you played in ${titleName(checkTitle)}, plus earlier titles if the league asks for them.`),
       el('li', {}, 'Enter your highest rank reached that season (peak), not where you ended.'),
-      el('li', {}, 'For each season, upload a screenshot of your rank and record with your Activision ID visible, or paste a Twitch clip / YouTube link.'),
+      el('li', {}, 'Every season needs a name (e.g. S2), your peak rank, wins and losses, and proof before you can send.'),
+      el('li', {}, 'For proof, paste a Twitch clip / YouTube link, or save the draft and use Attach screenshot on that season. Show your rank and record with your Activision ID visible.'),
+      el('li', {}, 'No ranked history? Tick “I have no ranked history to show” under Player details and send with no seasons.'),
       el('li', {}, 'Staff check everything against the proof. Missing or unclear proof slows your placement.')));
 
   page(staff ? (m.id ? 'checks' : 'new') : 'mine',
@@ -579,14 +634,15 @@ function viewEditor(check, seasons, mode) {
           seasonBox,
           el('div', { class: 'actions' }, el('button', { class: 'ghost', onclick: () => { m.rows.push(blankRow(checkTitle)); dirty(); drawSeasons(); } }, 'Add season'))),
         card('Screenshots & video',
-          m.id ? filesBlock({ id: m.id, league_id: m.league_id }, true) : el('p', { class: 'muted' }, 'Save first, then attach screenshots or phone recordings.')),
+          m.id ? (filesBox = filesBlock({ id: m.id, league_id: m.league_id }, true, { seasons: () => m.rows.filter(r => r.id && r.label.trim()).map(r => [r.id, seasonName(r, checkTitle)]), onChange: async () => { await loadFiles(); drawSeasons(); } })) : el('p', { class: 'muted' }, 'Save first, then attach screenshots or phone recordings.')),
         el('div', { class: 'actions' }, actions)),
       staff ? el('aside', { class: 'card' }, preview) : null));
   drawSeasons();
+  loadFiles().then(drawSeasons).catch(e => toast(e.message, true));
 }
 
 // ---------- evidence files ----------
-function filesBlock(c, editable) {
+function filesBlock(c, editable, hooks = {}) {
   const box = el('div'), grid = el('div', { class: 'files' }), prefix = `${c.league_id}/${c.id}`;
   const load = async () => {
     const files = (must(await sb.storage.from('evidence').list(prefix, { limit: 100, sortBy: { column: 'created_at', order: 'asc' } })) || []).filter(f => f.id);
@@ -594,13 +650,24 @@ function filesBlock(c, editable) {
     const urls = must(await sb.storage.from('evidence').createSignedUrls(files.map(f => `${prefix}/${f.name}`), 3600)) || [];
     grid.replaceChildren(...files.map((f, i) => {
       const url = urls[i]?.signedUrl, img = /\.(png|jpe?g|webp|gif)$/i.test(f.name);
-      const shown = f.name.replace(/^\d+-/, '');
+      const shown = fileLabel(f.name), tag = seasonOfFile(f.name);
+      const seasonList = hooks.seasons ? hooks.seasons() : [];
+      const tagName = tag ? (seasonList.find(s => s[0] === tag)?.[1] || 'a season') : null;
       return el('div', { class: 'file' },
         el('a', { href: url || '#', target: '_blank', rel: 'noopener' }, img && url ? el('img', { src: url, alt: shown, loading: 'lazy' }) : el('div', { class: 'ph' }, /\.(mp4|mov|webm)$/i.test(f.name) ? '▶ Video' : 'File')),
         el('div', { class: 'meta' }, el('span', { title: shown }, shown),
+          tagName ? el('span', { class: 'small muted' }, 'Proof for ' + tagName) : null,
+          editable && !tag && seasonList.length ? el('select', { 'aria-label': 'Use as proof for a season', style: 'width:auto', onchange: async e => {
+            const sid = e.target.value; if (!sid) return;
+            try {
+              must(await sb.storage.from('evidence').copy(`${prefix}/${f.name}`, `${prefix}/${Date.now()}--season-${sid}--${shown}`));
+              must(await sb.storage.from('evidence').remove([`${prefix}/${f.name}`]));
+              await load(); await hooks.onChange?.();
+            } catch (err) { toast(err.message, true); }
+          } }, el('option', { value: '' }, 'Proof for…'), seasonList.map(([id, nm]) => el('option', { value: id }, nm))) : null,
           editable ? el('button', { class: 'ghost', 'aria-label': 'Delete ' + shown, onclick: async () => {
             if (!confirm('Delete ' + shown + '?')) return;
-            try { must(await sb.storage.from('evidence').remove([`${prefix}/${f.name}`])); await load(); } catch (e) { toast(e.message, true); }
+            try { must(await sb.storage.from('evidence').remove([`${prefix}/${f.name}`])); await load(); await hooks.onChange?.(); } catch (e) { toast(e.message, true); }
           } }, 'Delete') : null));
     }));
   };
@@ -619,10 +686,12 @@ function filesBlock(c, editable) {
       }
       status.textContent = '';
       await load().catch(e => toast(e.message, true));
+      await hooks.onChange?.();
     };
     box.append(el('div', { class: 'actions', style: 'margin-top:0;align-items:center' }, input, label, status));
   }
   box.append(grid);
+  box.reload = () => load().catch(e => toast(e.message, true));
   load().catch(e => grid.replaceChildren(el('p', { class: 'bad small' }, e.message)));
   return box;
 }
@@ -687,10 +756,12 @@ async function viewDetail(c, seasons) {
 
   let actions = null;
   if (isAdmin()) {
-    const note = el('textarea', { maxlength: 500, placeholder: 'Internal reason (log and Discord post; players don’t see it)' });
+    const note = el('textarea', { maxlength: 500, placeholder: 'Internal reason (log and Discord post; players don’t see it). Required unless you’re confirming a clean pass or Ineligible result.' });
     const msg = el('textarea', { maxlength: 500, placeholder: c.source === 'player' ? 'Optional message the player will see' : 'Optional' });
     const go = (btn, action, extra) => busy(btn, async () => {
       if (action === 'reopen' && !note.value.trim()) throw new Error('Add a reason for reopening.');
+      const clean = c.status !== 'final' && ((a?.decision === 'Preliminary pass' && extra.decision === 'Eligible') || (a?.decision === 'Ineligible' && extra.decision === 'Ineligible'));
+      if (action === 'decide' && !clean && !note.value.trim()) throw new Error('Add an internal note explaining this decision. Only a clean pass or a clean Ineligible result can be confirmed without one.');
       await api(action, { check_id: c.id, note: note.value, message: msg.value, ...extra });
       toast(action === 'reopen' ? 'Reopened for changes.' : 'Decision saved.'); route();
     });
@@ -719,7 +790,7 @@ async function viewDetail(c, seasons) {
         card('Seasons', seasonTable(seasons, settings, c.title_id, true),
           c.notes ? el('p', { class: 'small' }, el('strong', {}, 'Staff notes: '), c.notes) : null),
         card('Player details', detailsTable(c.extras, settings, c, true)),
-        card('Screenshots & video', filesBlock(c, isAdmin())),
+        card('Screenshots & video', filesBlock(c, isAdmin(), { seasons: () => seasons.filter(s => s.label).map(s => [s.id, seasonName(s, c.title_id)]) })),
         history),
       el('aside', { class: 'card' }, a
         ? assessmentPanel({ ...a, minS: settings.minS }, c.requested_group, 'Official screening', `Screened by ${nameOf(c.submitted_by)} · ${fmt(c.submitted_at)}`, settings)
@@ -795,7 +866,7 @@ async function playerCheck(id) {
       !done ? el('p', { class: 'muted' }, 'Staff are reviewing your proof. You’ll see the decision here.') : null),
     card('Your seasons', seasonTable(seasons, league()?.settings, c.title_id, false)),
     card('Your details', detailsTable(c.extras, league()?.settings, c, false)),
-    card('Your screenshots & video', filesBlock({ id: c.id, league_id: c.league_id }, false)));
+    card('Your screenshots & video', filesBlock({ id: c.id, league_id: c.league_id }, false, { seasons: () => seasons.filter(s => s.label).map(s => [s.id, seasonName(s, c.title_id)]) })));
 }
 
 // ---------- audit log ----------
