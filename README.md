@@ -17,7 +17,7 @@ A website for FOCUS League and Blacksite COD League. Players sign in with Discor
 
 **Access:** a Discord admin role in a league gives admin access (sign-off, policy, activity log, identity tools). A staff role gives staff access (review submissions, run checks). Any other member of the server signs in as a player, unless you list player role IDs to limit it. Roles are re-read at every sign-in. Access lasts 24 hours, then people sign in again, so removing someone's Discord role removes their access within a day.
 
-**Player flow:** a player signs in → adds their Activision ID → *New submission* → lists their seasons with peak rank, W/L and proof (screenshots, video, Twitch/YouTube links) → *Send to staff*. After that they can't edit it unless staff send it back with a message. Players see their status, the final decision and any message from staff. They never see staff notes, screening flags or who verified what.
+**Player flow:** a player signs in → adds their Activision ID → *New submission* → lists their seasons with peak rank, W/L and a screenshot for each season (plus optional Twitch/YouTube/Discord links for staff) → *Send to staff*. After that they can't edit it unless staff send it back with a message. Players see their status, the final decision and any message from staff. They never see staff notes, screening flags or who verified what.
 
 **Staff flow:** submissions appear under *Waiting for staff*. Staff check each season against the proof and tick *Verified* (their name is stamped on it), or *Send back to player* with what to fix. Then they *Submit for screening* → *Passed screening* (spot-check these) or *Needs sign-off* → an admin approves (Eligible) or denies (Ineligible) with an internal note and an optional message to the player → *Final*. Staff can also start a check themselves for a player who hasn't signed up. Every step goes in the activity log and, if set up, the league's Discord log channel.
 
@@ -113,7 +113,7 @@ For the seasons listed under *Policy → Require a Combat Record screenshot* (BO
 - **Wrong season, Lifetime selected, not Ranked Play, unreadable, or math that doesn't add up → the screenshot is refused** and the player is told what to fix.
 - When it passes, wins, losses and K/D fill in automatically and **lock**. Players can't type them for these seasons.
 - *Send to staff* stays blocked until every required season has a passing screenshot. The server checks this again when the player sends.
-- **Clip links (Twitch, YouTube, Discord):** can't be read automatically. A link lets the player send without a read screenshot and type W/L and K/D themselves, but the submission is flagged "clip link only" so staff check those numbers against the clip by hand.
+- **Links (Twitch, YouTube, Discord)** live in the *Extra proof links* section at the bottom of the form. They're optional and don't count as proof: every season needs a screenshot, and a link never unlocks W/L or K/D. Staff use links to double-check a season that looks off.
 - Staff see "Read by RankVerify: Season 02 · 93–70 · …" under each read screenshot. Staff still verify each season themselves: a carefully edited image can pass the math, and the Combat Record screen doesn't show the player's Activision ID or peak rank.
 
 Tips for players: use the original screenshot (not a resized or cropped copy), keep the cursor off the season tabs, and include the whole screen.

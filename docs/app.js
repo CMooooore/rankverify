@@ -1,6 +1,6 @@
 // Pinned to an exact version so a changed copy on the CDN can't slip in. Update deliberately.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanManual, scanOfFile, seasonNumber } from './rankverify.js';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanOfFile, seasonNumber } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -420,14 +420,15 @@ function viewEditor(check, seasons, mode) {
   // Scan seasons: W/L and K/D come only from a Combat Record screenshot the site has read.
   const mustScan = r => needsScan(settings, r.title_id, r.label);
   const scanned = r => r.id ? scanFor(r, m.files) : null;
-  // A clip link unlocks typing (staff check it by hand); a read screenshot always wins.
-  const locked = r => !staff && mustScan(r) && (!!scanned(r) || !r.evidence_url);
+  // Players can't type W/L and K/D for scan seasons: they come only from a read screenshot.
+  const locked = r => !staff && mustScan(r);
   const applyScan = r => {
     const x = locked(r) && scanned(r);
     const want = x ? [x.wins, x.losses, scanKd(x)] : [null, null, null];
     if (locked(r) && (r.wins !== want[0] || r.losses !== want[1] || (r.kd == null ? null : Number(r.kd)) !== want[2])) { [r.wins, r.losses, r.kd] = want; S.dirty = true; }
   };
-  const proven = r => !!r.evidence_url || tagged(r);
+  // Proof is a screenshot or video attached to the season. Extra links are for staff only.
+  const proven = r => tagged(r);
   const blank = r => !String(r.label || '').trim() && r.peak_rank === 'Unknown' && r.wins == null && r.losses == null && r.kd == null && !r.evidence_url && !tagged(r);
   let filesBox = null;
   const loadFiles = async () => {
@@ -436,7 +437,7 @@ function viewEditor(check, seasons, mode) {
   };
   const dirty = () => { S.dirty = true; };
   const preview = el('div');
-  const seasonBox = el('div');
+  const seasonBox = el('div'), linksBox = el('div');
   const dupNote = el('p', { class: 'small' });
   const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd, verified: r.verified, proof: proven(r) });
   // Player checklist: public rules only, applied live to what the player has typed.
@@ -446,8 +447,8 @@ function viewEditor(check, seasons, mode) {
   const scanRows = () => m.rows.filter(r => !blank(r)).map(r => ({ ...r, title_id: r.title_id || checkTitle }));
   const scanItems = () => {
     if (!(settings.scanSeasons || []).length) return [];
-    const gaps = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras), manual = scanManual(scanRows(), m.files, settings, checkTitle);
-    return [...gaps, ...manual].map(t => ({ ok: false, text: t })).concat(gaps.length || manual.length ? [] : [{ ok: true, text: `Combat Record read for ${settings.scanSeasons.join(' and ')}` }]);
+    const gaps = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras);
+    return gaps.map(t => ({ ok: false, text: t })).concat(gaps.length ? [] : [{ ok: true, text: `Combat Record read for ${settings.scanSeasons.join(' and ')}` }]);
   };
   const drawChecklist = () => {
     const items = [...checklist(m.requested_group), ...scanItems()], bad = items.filter(i => !i.ok);
@@ -482,16 +483,16 @@ function viewEditor(check, seasons, mode) {
     const mine = m.files.filter(n => seasonOfFile(n) === r.id);
     const x = mustScan(r) ? scanned(r) : null;
     const status = mustScan(r)
-      ? el('span', { class: x ? 'good' : 'warn' }, x ? `🔒 Read from your screenshot: ${scanLine(x)}` : r.evidence_url ? 'Clip link only: type your W/L and K/D. Staff will check them against the clip by hand. A screenshot or video the site can read is faster.' : `Needs a Combat Record screenshot or video with Season ${two(seasonNumber(r.label) ?? '?')} selected (Ranked Play), or a clip link`)
-      : el('span', { class: proven(r) ? 'muted' : 'warn' }, r.evidence_url ? 'Proof link added' : mine.length ? `${mine.length} screenshot${mine.length === 1 ? '' : 's'} attached` : 'No proof yet');
+      ? el('span', { class: x ? 'good' : 'warn' }, x ? `🔒 Read from your screenshot: ${scanLine(x)}` : `Needs a Combat Record screenshot or video with Season ${two(seasonNumber(r.label) ?? '?')} selected (Ranked Play)`)
+      : el('span', { class: proven(r) ? 'muted' : 'warn' }, mine.length ? `${mine.length} screenshot${mine.length === 1 ? '' : 's'} attached` : 'No screenshot yet');
     if (!r.id) return el('span', {}, status, el('span', { class: 'muted' }, ' · save the draft to attach a screenshot'));
     const input = el('input', { type: 'file', accept: 'image/*,video/*', multiple: true, class: 'vh', id: 'sp-' + r.id });
     input.onchange = async () => {
       const list = [...input.files]; input.value = '';
       let left = await filesLeft(`${m.league_id}/${m.id}`);
       for (const f of list) {
-        if (left <= 0) { toast(`This submission already has ${MAX_FILES} files. Delete some, or use a Twitch/YouTube link.`, true); break; }
-        if (f.size > MAX_FILE) { toast(`${f.name} is over 50 MB. Trim the video or share a link instead.`, true); continue; }
+        if (left <= 0) { toast(`This submission already has ${MAX_FILES} files. Delete some first.`, true); break; }
+        if (f.size > MAX_FILE) { toast(`${f.name} is over 50 MB. Trim the video or use a screenshot.`, true); continue; }
         let tag = '';
         const video = /^video\//.test(f.type);
         if (mustScan(r) && video) {
@@ -500,7 +501,7 @@ function viewEditor(check, seasons, mode) {
           try { x = await (await import('./scan.js')).scanVideo(f, want, (i, n) => { status.textContent = `Reading video… frame ${i} of ${n}`; }); }
           catch { x = null; }
           if (x?.ok) tag = scanTag(x) + '--';
-          else toast(`${f.name}: couldn’t find a clear Combat Record frame with Season ${two(want)} selected, so it’s attached as extra proof only. ${x?.problems?.[0] || ''}`, true);
+          else { const why = `couldn’t find a clear Combat Record frame with Season ${two(want)} selected. ${x?.problems?.[0] || ''}`; if (!staff) { toast(`${f.name}: not accepted, ${why}`, true); continue; } toast(`${f.name}: ${why} Uploaded without a reading.`, true); }
         } else if (mustScan(r) && /^image\//.test(f.type)) {
           status.textContent = 'Reading screenshot… (first time can take a few seconds)';
           const want = seasonNumber(r.label);
@@ -551,14 +552,16 @@ function viewEditor(check, seasons, mode) {
         el('label', {}, 'Losses', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.losses ?? '', disabled: lock, placeholder: lock ? 'From screenshot' : null, oninput: on('losses', intOrNull) })),
         el('label', {}, 'Overall K/D', el('input', { type: 'number', min: 0, max: 20, step: 0.01, inputmode: 'decimal', placeholder: lock ? 'From screenshot' : '1.05', value: r.kd ?? '', disabled: lock, oninput: on('kd', v => v === '' ? null : Number(v)) })),
         el('button', { class: 'rm', 'aria-label': 'Remove season ' + (i + 1), onclick: () => { if (!r.id && !r.label && r.wins == null || confirm('Remove this season?')) { if (r.id) m.removed.push(r.id); m.rows.splice(i, 1); dirty(); drawSeasons(); } } }, '× Remove'),
-        el('label', { class: 'wide' }, 'Proof link (Twitch clip, YouTube, Discord message)',
-          el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: on('evidence_url', v => v.trim()), onchange: () => drawSeasons() })),
+        el('div', { class: 'wide' }, el('small', { class: 'muted', style: 'display:block' }, mustScan(r) ? 'Combat Record screenshot (required, read by the site)' : 'Screenshot (required)'), seasonProof(r)),
         staff ? el('label', { class: 'vcell' }, el('input', { type: 'checkbox', checked: r.verified, onchange: e => {
-          if (e.target.checked && !proven(r)) { e.target.checked = false; toast(`Add a proof link or attach a screenshot to ${r.label.trim() || 'this season'} before ticking Verified.`, true); return; }
+          if (e.target.checked && !proven(r)) { e.target.checked = false; toast(`Attach a screenshot to ${r.label.trim() || 'this season'} before ticking Verified.`, true); return; }
           on('verified')(e);
         } }), 'Verified') : el('span'),
-        el('div', { class: 'stamp' }, r._badge, ' ', note, ' · ', seasonProof(r)));
+        el('div', { class: 'stamp' }, r._badge, ' ', note));
     }));
+    const named = m.rows.filter(r => !blank(r) || r.label.trim());
+    linksBox.replaceChildren(...(named.length ? named.map((r, i) => el('label', { style: 'margin-top:8px' }, r.label.trim() ? seasonName(r, checkTitle) : `Season row ${i + 1}`,
+      el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: e => { r.evidence_url = e.target.value.trim(); dirty(); } }))) : [el('p', { class: 'muted small' }, 'Add a season first.')]));
     refresh();
   };
 
@@ -575,7 +578,7 @@ function viewEditor(check, seasons, mode) {
     }
     const unnamed = m.rows.findIndex(r => !r.label.trim());
     if (unnamed >= 0) throw new Error(`Season row ${unnamed + 1} needs a name, e.g. S2.`);
-    if (staff) for (const r of m.rows) if (r.verified && !proven(r)) throw new Error(`${r.label.trim()} is ticked Verified but has no proof link or screenshot.`);
+    if (staff) for (const r of m.rows) if (r.verified && !proven(r)) throw new Error(`${r.label.trim()} is ticked Verified but has no screenshot.`);
     for (const r of m.rows) {
       if (r.evidence_url && !/^https:\/\/\S+$/i.test(r.evidence_url)) throw new Error(`Proof link for ${r.label || 'a season'} must start with https://`);
       for (const k of ['wins', 'losses']) if (r[k] != null && !(Number.isInteger(r[k]) && r[k] >= 0)) throw new Error(`${k} for ${r.label || 'a season'} must be a whole number.`);
@@ -674,12 +677,12 @@ function viewEditor(check, seasons, mode) {
       if (!rows.length && !m.extras.noHistory) throw new Error('Add at least one season, or tick “I have no ranked history to show”.');
       for (const [i, r] of rows.entries()) {
         const gaps = seasonGaps(toInput(r), null);
-        if (gaps.length) throw new Error(`${r.label.trim() || 'Season row ' + (i + 1)}: add ${gaps.join(', ')}.${!r.id && gaps.some(g => g.startsWith('proof')) ? ' Save the draft first to attach a screenshot.' : ''}`);
+        if (gaps.length) throw new Error(`${r.label.trim() || 'Season row ' + (i + 1)}: add ${gaps.join(', ')}.${!r.id && gaps.includes('a screenshot') ? ' Save the draft first to attach a screenshot.' : ''}`);
       }
       const scanMiss = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras);
       if (scanMiss.length) throw new Error(scanMiss[0]);
       if (!agree.checked) throw new Error('Tick the box to agree to the declaration before sending.');
-      const warned = [...checklist(m.requested_group).filter(i => !i.ok), ...scanManual(scanRows(), m.files, settings, checkTitle).map(text => ({ text }))];
+      const warned = checklist(m.requested_group).filter(i => !i.ok);
       if (warned.length && !confirm(`Your checklist still shows ${warned.length} problem${warned.length === 1 ? '' : 's'}:\n\n${warned.map(w => '• ' + w.text).join('\n')}\n\nStaff will see that you were warned. Send anyway?`)) return;
       if (!confirm('Send to staff? You can’t edit it after this unless staff send it back.')) return;
       const id = await save(); await api('player_send', { check_id: id, agree: true }); toast('Sent to staff.'); reopenAt(id);
@@ -734,8 +737,9 @@ function viewEditor(check, seasons, mode) {
     el('ul', { class: 'flags' },
       el('li', {}, `List every ranked season you played in ${titleName(checkTitle)}, plus earlier titles if the league asks for them.`),
       el('li', {}, 'Enter your highest rank reached that season (peak), not where you ended.'),
-      el('li', {}, 'Every season needs a name (e.g. S2), your peak rank, wins and losses, and proof before you can send.'),
-      el('li', {}, 'For proof, paste a Twitch clip / YouTube link, or save the draft and use Attach screenshot on that season. Show your rank and record with your Activision ID visible.'),
+      el('li', {}, 'Every season needs a name (e.g. S2), your peak rank, wins and losses, and a screenshot before you can send.'),
+      el('li', {}, 'Save the draft, then use Attach screenshot on each season. Use the original, full-screen screenshot. For Combat Record seasons the site reads it and fills in your W/L and K/D.'),
+      el('li', {}, 'Optional: add a Twitch / YouTube / Discord link under Extra proof links. Staff use it to double-check anything that looks off.'),
       el('li', {}, 'No ranked history? Tick “I have no ranked history to show” under Player details and send with no seasons.'),
       el('li', {}, 'Staff check everything against the proof. Missing or unclear proof slows your placement.')));
 
@@ -757,6 +761,9 @@ function viewEditor(check, seasons, mode) {
           el('div', { class: 'actions' }, el('button', { class: 'ghost', onclick: () => { m.rows.push(blankRow(checkTitle)); dirty(); drawSeasons(); } }, 'Add season'))),
         card('Screenshots & video',
           m.id ? (filesBox = filesBlock({ id: m.id, league_id: m.league_id }, true, { seasons: () => m.rows.filter(r => r.id && r.label.trim()).map(r => [r.id, seasonName(r, checkTitle)]), taggable: () => m.rows.filter(r => r.id && r.label.trim() && !locked(r)).map(r => [r.id, seasonName(r, checkTitle)]), onChange: async () => { await loadFiles(); drawSeasons(); } })) : el('p', { class: 'muted' }, 'Save first, then attach screenshots or phone recordings.')),
+        card('Extra proof links (optional)',
+          el('p', { class: 'muted small' }, staff ? 'Links don’t count as proof. Use them to double-check a season that looks off.' : 'Optional. A Twitch clip, YouTube video or Discord message for any season. Staff use these to double-check; your screenshots are still required.'),
+          linksBox),
         staff ? null : card('Your checklist', checklistBox), declCard,
         el('div', { class: 'actions' }, actions)),
       staff ? el('aside', { class: 'card' }, preview) : null));
@@ -822,6 +829,16 @@ function filesBlock(c, editable, hooks = {}) {
   return box;
 }
 
+// Screenshot status for one season in the read-only tables. files: names in the check's evidence folder (null = not loaded).
+function shotCell(s, files) {
+  if (!files) return el('span', { class: 'muted' }, '…');
+  const mine = files.filter(n => seasonOfFile(n) === s.id);
+  const x = scanFor(s, files);
+  if (x) return el('span', { class: 'good' }, 'Read ✓');
+  return mine.length ? el('span', {}, `${mine.length} attached`) : el('span', { class: 'warn' }, 'None');
+}
+const evidenceNames = async c => (must(await sb.storage.from('evidence').list(`${c.league_id}/${c.id}`, { limit: 1000 })) || []).filter(f => f.id).map(f => f.name);
+
 // ---------- staff check view ----------
 async function viewCheck(id) {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return viewList();
@@ -833,9 +850,9 @@ async function viewCheck(id) {
   return viewDetail(c, seasons);
 }
 
-function seasonTable(seasons, settings, checkTitle, staffView) {
+function seasonTable(seasons, settings, checkTitle, staffView, files) {
   return el('div', { class: 'scroll' }, el('table', {},
-    el('thead', {}, el('tr', {}, ['Season', 'Policy', 'Peak', 'W–L', 'K/D', 'Proof', 'Verified'].map(h => el('th', {}, h)))),
+    el('thead', {}, el('tr', {}, ['Season', 'Policy', 'Peak', 'W–L', 'K/D', 'Screenshot', 'Extra link', 'Verified'].map(h => el('th', {}, h)))),
     el('tbody', {}, seasons.map(s => {
       const pol = seasonPolicy({ title: s.title_id, label: s.label }, settings, checkTitle);
       return el('tr', {},
@@ -844,7 +861,8 @@ function seasonTable(seasons, settings, checkTitle, staffView) {
         el('td', {}, s.peak_rank),
         el('td', {}, `${s.wins ?? '?'}–${s.losses ?? '?'}`),
         el('td', {}, s.kd != null ? Number(s.kd).toFixed(2) : '—'),
-        el('td', {}, s.evidence_url ? el('a', { href: s.evidence_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : el('span', { class: 'muted' }, 'None')),
+        el('td', {}, shotCell(s, files)),
+        el('td', {}, s.evidence_url ? el('a', { href: s.evidence_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : el('span', { class: 'muted' }, '—')),
         el('td', {}, s.verified ? (staffView ? el('span', {}, nameOf(s.verified_by), el('br'), el('span', { class: 'small muted' }, fmt(s.verified_at))) : '✓') : el('span', { class: 'warn' }, 'No')));
     }))));
 }
@@ -868,6 +886,7 @@ function detailsTable(x, settings, c, staffView) {
 
 async function viewDetail(c, seasons) {
   const a = c.assessment;
+  const files = await evidenceNames(c).catch(() => null);
   const settings = { ...DEFAULT_SETTINGS, ...(a?.settings || {}) };
   const overrode = a && ((a.decision === 'Ineligible' && c.final_decision === 'Eligible') || (a.decision === 'Preliminary pass' && c.final_decision === 'Ineligible'));
   const verdict = c.status === 'final'
@@ -914,7 +933,7 @@ async function viewDetail(c, seasons) {
     el('div', { class: 'layout' },
       el('div', { class: 'col' },
         verdict, actions,
-        card('Seasons', seasonTable(seasons, settings, c.title_id, true),
+        card('Seasons', seasonTable(seasons, settings, c.title_id, true, files),
           c.notes ? el('p', { class: 'small' }, el('strong', {}, 'Staff notes: '), c.notes) : null),
         card('Player details', detailsTable(c.extras, settings, c, true)),
         card('Screenshots & video', filesBlock(c, isAdmin(), { seasons: () => seasons.filter(s => s.label).map(s => [s.id, seasonName(s, c.title_id)]) })),
@@ -991,7 +1010,7 @@ async function playerCheck(id) {
       done && c.final_decision === 'Provisional' ? el('p', { class: 'muted' }, `Staff will review your play by ${c.review_at}. If you’re clearly above this division, you’ll be moved up.`) : null,
       c.player_message && done ? el('p', {}, '“', c.player_message, '”') : null,
       !done ? el('p', { class: 'muted' }, 'Staff are reviewing your proof. You’ll see the decision here.') : null),
-    card('Your seasons', seasonTable(seasons, league()?.settings, c.title_id, false)),
+    card('Your seasons', seasonTable(seasons, league()?.settings, c.title_id, false, await evidenceNames(c).catch(() => null))),
     card('Your details', detailsTable(c.extras, league()?.settings, c, false)),
     card('Your screenshots & video', filesBlock({ id: c.id, league_id: c.league_id }, false, { seasons: () => seasons.filter(s => s.label).map(s => [s.id, seasonName(s, c.title_id)]) })));
 }

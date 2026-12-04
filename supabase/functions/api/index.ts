@@ -48,7 +48,7 @@ function seasonGaps(x, ranks) {
   if (!String(x.label ?? '').trim()) gaps.push('season name');
   if (!x.rank || x.rank === 'Unknown' || (ranks && !ranks.includes(x.rank))) gaps.push('peak rank');
   if (!isCount(x.w) || !isCount(x.l)) gaps.push('W/L');
-  if (!x.proof) gaps.push('proof (link or screenshot)');
+  if (!x.proof) gaps.push('a screenshot');
   return gaps;
 }
 
@@ -73,22 +73,17 @@ function scanGaps(rows, files, settings, checkTitle, extras) {
     const row = (rows || []).find(r => zeroless(fullKey(r.title_id || checkTitle, r.label)) === zeroless(seasonKey(need)));
     if (!row) { if (!extras?.noHistory) out.push(`${need}: add this season and attach your Combat Record screenshot with Season ${String(seasonNumber(need)).padStart(2, '0')} selected.`); continue; }
     const scan = scanFor(row, files), name = String(row.label).trim();
-    if (!scan) { if (!row.evidence_url) out.push(`${name}: attach a Combat Record screenshot or video with Season ${String(seasonNumber(row.label)).padStart(2, '0')} selected (the site has to read it), or paste a clip link for staff to check.`); continue; }
+    if (!scan) { out.push(`${name}: attach a Combat Record screenshot or video with Season ${String(seasonNumber(row.label)).padStart(2, '0')} selected. The site has to read it before you can send.`); continue; }
     if (row.wins !== scan.wins || row.losses !== scan.losses || (row.kd == null ? null : Number(row.kd)) !== scanKd(scan)) out.push(`${name}: wins, losses and K/D must match your screenshot (${scan.wins}–${scan.losses}, K/D ${scanKd(scan)}).`);
   }
   return out;
 }
 
-function scanManual(rows, files, settings, checkTitle) {
-  return (rows || []).filter(r => r.evidence_url && needsScan(settings, r.title_id || checkTitle, r.label) && !scanFor(r, files))
-    .map(r => `${String(r.label).trim()}: clip link only, not read by the site. Staff will check W/L and K/D against it by hand.`);
-}
-
 const SEND_BACK = [
-  { key: 'proof-missing', season: true, text: 'Add proof for this season: a screenshot or clip of your rank and record.' },
+  { key: 'proof-missing', season: true, text: 'Add a screenshot for this season showing your rank and record.' },
   { key: 'proof-no-id', season: true, text: 'Your proof doesn’t show your Activision ID. Use one where your ID is visible.' },
   { key: 'proof-wrong-season', season: true, text: 'Your proof is from a different season. Attach proof for this season.' },
-  { key: 'proof-unclear', season: true, text: 'Your proof is blurry, cropped or won’t open. Upload a clear screenshot or public link.' },
+  { key: 'proof-unclear', season: true, text: 'Your screenshot is blurry, cropped or won’t open. Upload a clear, full-screen screenshot.' },
   { key: 'proof-no-peak', season: true, text: 'Your proof doesn’t show your peak rank. Add one that does.' },
   { key: 'proof-no-record', season: true, text: 'Your proof doesn’t show your wins and losses. Add one that does.' },
   { key: 'rank-mismatch', season: true, text: 'The peak rank you entered doesn’t match your proof. Enter the rank shown.' },
@@ -442,7 +437,8 @@ async function proofFiles(c: any): Promise<string[]> {
   if (error) throw error;
   return (data ?? []).map((f: any) => String(f.name));
 }
-const hasProof = (r: any, files: string[]) => !!r.evidence_url || files.some(n => n.includes(`--season-${r.id}--`));
+// Proof is a screenshot or video attached to that season. Extra links are for staff only and don't count.
+const hasProof = (r: any, files: string[]) => files.some(n => n.includes(`--season-${r.id}--`));
 
 async function submit(user: any, body: any) {
   const c = await loadCheck(body.check_id);
@@ -552,7 +548,7 @@ async function playerSend(user: any, body: any) {
   const { sent: _old, ...extras } = c.extras ?? {};
   const list = playerChecklist({ title: c.title_id, ranks: ttl?.ranks, settings: lg?.settings ?? {}, extras,
     seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: true, proof: hasProof(r, files) })) }, c.requested_group);
-  const warnings = [...list.filter((i: any) => !i.ok).map((i: any) => String(i.text)), ...scanManual(rows ?? [], files, lg?.settings ?? {}, c.title_id)].map((t: string) => t.slice(0, 200)).slice(0, 10);
+  const warnings = [...list.filter((i: any) => !i.ok).map((i: any) => String(i.text))].map((t: string) => t.slice(0, 200)).slice(0, 10);
   const sent = { agreed: true, agreed_at: new Date().toISOString(), agreed_by: who.name, activision_id: c.player_tag, policy: DECLARATION.version, warnings };
   const { error: xerr } = await db.from('checks').update({ extras: { ...extras, sent } }).eq('id', c.id).eq('status', 'player_draft');
   if (xerr) throw xerr;
