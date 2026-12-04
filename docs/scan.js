@@ -228,9 +228,27 @@ export async function analyze(img, ocr, photo = false) {
   }
 
   const wins = find('WINS'), losses = find('LOSSES'), deaths = find('DEATHS');
-  const dl = deaths.sort((a, b) => b.y0 - a.y0)[0];
-  const elimL = dl && words.filter(w => (like(w, 'ELIMINATIONS') || like(w, 'KILLS')) && Math.abs(CY(w) - CY(dl)) < H(dl) && w.x1 <= dl.x0).sort((a, b) => b.x1 - a.x1)[0];
-  const wl = wins[0], ll = losses.sort((a, b) => b.y0 - a.y0)[0];
+  let dl = deaths.sort((a, b) => b.y0 - a.y0)[0];
+  let wl = wins[0], ll = losses.sort((a, b) => b.y0 - a.y0)[0];
+  const isElim = w => like(w, 'ELIMINATIONS') || like(w, 'KILLS');
+  let elimL = dl ? words.filter(w => isElim(w) && Math.abs(CY(w) - CY(dl)) < H(dl) && w.x1 <= dl.x0).sort((a, b) => b.x1 - a.x1)[0]
+    : (wl || ll) ? words.filter(w => isElim(w) && Math.abs(CY(w) - CY(wl || ll)) < H(wl || ll) && w.x0 > (wl || ll).x1).sort((a, b) => a.x0 - b.x0)[0] : null;
+  // The four labels sit on one row at fixed spacing: Losses is as far right of Wins as Deaths is of Eliminations
+  // (0.65 of the Wins → Eliminations gap). A label the OCR missed is placed from the others.
+  {
+    const d = wl && elimL ? elimL.x0 - wl.x0 : ll && dl ? dl.x0 - ll.x0 : wl && dl ? (dl.x0 - wl.x0) / 1.65 : null;
+    const at = (from, dx, chars) => { const h = H(from), w = h * chars * 0.75; return { text: '', x0: from.x0 + dx, x1: from.x0 + dx + w, y0: from.y0, y1: from.y1, placed: true }; };
+    if (d > 0) {
+      if (!ll && wl) ll = at(wl, d * 0.65, 6);
+      if (!wl && ll) wl = at(ll, -d * 0.65, 4);
+      if (!dl && elimL) dl = at(elimL, d * 0.65, 6);
+      if (!elimL && dl) elimL = at(dl, -d * 0.65, 12);
+      if (!elimL && wl) elimL = at(wl, d, 12);
+      if (!dl && wl) dl = at(wl, d * 1.65, 6);
+      const made = [wl, ll, elimL, dl].filter(w => w?.placed).length;
+      if (made) res.notes.push(`${made} stat label${made > 1 ? 's' : ''} placed from the screen layout.`);
+    }
+  }
   // Each count: the full-screen reading first, then closer readings of just the area under its label.
   // The ratio check below picks the reading that agrees with what the game shows.
   const reads = async (label, deep) => {
