@@ -11,10 +11,12 @@ export const RANKS = ['Unknown', ...['Bronze', 'Silver', 'Gold', 'Platinum', 'Di
 // rules[A|B|C]: cmgRequired, faceitRequired, cmgLifetimeMax, cmgTitleMax, proTitleMax,
 //   proLifetimeMax (numbers; 0 = none allowed), declarations: [keys], notes: [text].
 // declarations: [{ key, label }] yes/no questions every player answers.
+// scanSeasons: seasons (e.g. "BO7 S2") that need a Combat Record screenshot the site has read;
+//   players can't type W/L or K/D for these, and can't send until each one is read.
 export const DEFAULT_SETTINGS = {
   names: { A: 'Group A', B: 'Group B', C: 'Group C' },
   capB: 'Crimson III', capC: 'Diamond III', minB: 100, minC: 150, minS: 2, minCombinedB: 0, minCombinedC: 0, threshold: 65, kdReview: 0,
-  reviewOnly: [], countTitles: [], countSeasons: [], rules: { A: {}, B: {}, C: {} }, declarations: [], announcement: '',
+  reviewOnly: [], countTitles: [], countSeasons: [], scanSeasons: [], rules: { A: {}, B: {}, C: {} }, declarations: [], announcement: '',
 };
 export const DETAIL_KEYS = ['noHistory', 'cmgUrl', 'cmgLifetime', 'cmgTitle', 'faceitUrl', 'proTitle', 'proLifetime', 'otherAccounts', 'decl'];
 
@@ -56,6 +58,44 @@ export function seasonGaps(x, ranks) {
   if (!isCount(x.w) || !isCount(x.l)) gaps.push('W/L');
   if (!x.proof) gaps.push('proof (link or screenshot)');
   return gaps;
+}
+
+// ---------- screenshot scans ----------
+// A screenshot the site has read is saved as <time>--season-<id>--scan-s<NN>-<W>-<L>-<E>-<D>-<wl×100|x>-<kd×100|x>--<name>.
+const zeroless = k => k.replace(/s0+(\d)/g, 's$1');
+export const needsScan = (settings, title, label) => !!label && (withDefaults(settings).scanSeasons || []).map(x => zeroless(seasonKey(x))).includes(zeroless(fullKey(title, label)));
+export const seasonNumber = label => { const m = String(label ?? '').match(/(\d+)\s*$/); return m ? Number(m[1]) : null; };
+export const scanKd = x => x.deaths > 0 ? Math.round(x.elims / x.deaths * 100) / 100 : null;
+export const scanTag = x => `scan-s${String(x.season).padStart(2, '0')}-${x.wins}-${x.losses}-${x.elims}-${x.deaths}-${x.wl != null ? Math.round(x.wl * 100) : 'x'}-${x.kd != null ? Math.round(x.kd * 100) : 'x'}`;
+export function scanOfFile(name) {
+  const m = String(name).match(/--season-([0-9a-f-]{36})--scan-s(\d{1,2})-(\d+)-(\d+)-(\d+)-(\d+)-(\d+|x)-(\d+|x)--/i);
+  if (!m) return null;
+  const r = v => v === 'x' ? null : Number(v) / 100;
+  return { seasonId: m[1], season: Number(m[2]), wins: Number(m[3]), losses: Number(m[4]), elims: Number(m[5]), deaths: Number(m[6]), wl: r(m[7]), kd: r(m[8]), file: name };
+}
+// The newest read screenshot for a season row that shows the right season tab.
+export function scanFor(row, files) {
+  const want = seasonNumber(row.label);
+  return (files || []).filter(n => !row.id || String(n).includes(`--season-${row.id}--`)).sort().reverse().map(scanOfFile).find(x => x && x.seasonId === row.id && x.season === want) || null;
+}
+// What stops a submission being sent: every scan season listed, each with a matching read screenshot
+// (or, failing that, a proof link staff check by hand), and W/L and K/D exactly as read. rows: { id, title_id, label, wins, losses, kd }.
+export function scanGaps(rows, files, settings, checkTitle, extras) {
+  const s = withDefaults(settings), out = [];
+  for (const need of s.scanSeasons || []) {
+    const row = (rows || []).find(r => zeroless(fullKey(r.title_id || checkTitle, r.label)) === zeroless(seasonKey(need)));
+    if (!row) { if (!extras?.noHistory) out.push(`${need}: add this season and attach your Combat Record screenshot with Season ${String(seasonNumber(need)).padStart(2, '0')} selected.`); continue; }
+    const scan = scanFor(row, files), name = String(row.label).trim();
+    if (!scan) { if (!row.evidence_url) out.push(`${name}: attach a Combat Record screenshot or video with Season ${String(seasonNumber(row.label)).padStart(2, '0')} selected (the site has to read it), or paste a clip link for staff to check.`); continue; }
+    if (row.wins !== scan.wins || row.losses !== scan.losses || (row.kd == null ? null : Number(row.kd)) !== scanKd(scan)) out.push(`${name}: wins, losses and K/D must match your screenshot (${scan.wins}–${scan.losses}, K/D ${scanKd(scan)}).`);
+  }
+  return out;
+}
+
+// Scan seasons backed only by a proof link: nothing was read, so staff must check them by hand.
+export function scanManual(rows, files, settings, checkTitle) {
+  return (rows || []).filter(r => r.evidence_url && needsScan(settings, r.title_id || checkTitle, r.label) && !scanFor(r, files))
+    .map(r => `${String(r.label).trim()}: clip link only, not read by the site. Staff will check W/L and K/D against it by hand.`);
 }
 
 // Pre-worded findings staff pick when sending a submission back. season: true = tied to one season.
