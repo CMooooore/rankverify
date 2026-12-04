@@ -235,7 +235,7 @@ async function playerSend(user: any, body: any) {
   const { data: owner } = await db.from('players').select('user_id').eq('id', c.player_id).maybeSingle();
   if (!who || owner?.user_id !== user.id) throw new HttpError(403, 'This is not your submission.');
   if (c.status !== 'player_draft') throw new HttpError(409, 'Already sent to staff.');
-  const { data: rows } = await db.from('check_seasons').select('id,title_id,label,peak_rank,wins,losses,evidence_url').eq('check_id', c.id).order('position');
+  const { data: rows } = await db.from('check_seasons').select('id,title_id,label,peak_rank,wins,losses,kd,evidence_url').eq('check_id', c.id).order('position');
   const files = await proofFiles(c);
   if (!rows?.length && !c.extras?.noHistory) throw new HttpError(400, 'Add at least one season, or tick "I have no ranked history to show".');
   const gaps = (rows ?? []).map((r: any, i: number) => {
@@ -243,11 +243,14 @@ async function playerSend(user: any, body: any) {
     return miss.length ? `${String(r.label || '').trim() || 'Season ' + (i + 1)}: add ${miss.join(', ')}.` : null;
   }).filter(Boolean);
   if (gaps.length) throw new HttpError(400, gaps.slice(0, 3).join(' '));
-  if (body.agree !== true) throw new HttpError(400, 'Tick the box to agree to the declaration before sending.');
   const [{ data: lg }, { data: ttl }] = await Promise.all([
     db.from('leagues').select('name,settings').eq('id', c.league_id).single(),
     db.from('titles').select('ranks').eq('id', c.title_id).single(),
   ]);
+  // Scan seasons: each needs a screenshot the site read with the right season tab, and W/L and K/D exactly as read.
+  const scanMiss = scanGaps(rows ?? [], files, lg?.settings ?? {}, c.title_id, c.extras);
+  if (scanMiss.length) throw new HttpError(400, scanMiss.slice(0, 2).join(' '));
+  if (body.agree !== true) throw new HttpError(400, 'Tick the box to agree to the declaration before sending.');
   // The player's agreement and their checklist at send time, stamped by the server so neither can be edited from the site.
   const { sent: _old, ...extras } = c.extras ?? {};
   const list = playerChecklist({ title: c.title_id, ranks: ttl?.ranks, settings: lg?.settings ?? {}, extras,

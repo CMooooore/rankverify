@@ -1,6 +1,6 @@
 // Pinned to an exact version so a changed copy on the CDN can't slip in. Update deliberately.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage } from './rankverify.js';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanOfFile, seasonNumber } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -51,7 +51,9 @@ const seasonName = (s, checkTitle) => (s.title_id && s.title_id !== checkTitle ?
 const tone = d => d === 'Ineligible' ? 'bad' : d === 'Manual review' ? 'warn' : 'good';
 // Screenshots tied to one season are saved as <time>--season-<season id>--<name>.
 const seasonOfFile = n => (String(n).match(/--season-([0-9a-f-]{36})--/i) || [])[1] || null;
-const fileLabel = n => String(n).replace(/^\d+-+(season-[0-9a-f-]{36}--)?/i, '');
+const fileLabel = n => String(n).replace(/^\d+-+(season-[0-9a-f-]{36}--)?(scan-s\d+(-(\d+|x)){6}--)?/i, '');
+const two = n => String(n).padStart(2, '0');
+const scanLine = x => `Season ${two(x.season)} · ${x.wins}–${x.losses} · ${x.elims} elims / ${x.deaths} deaths · W/L ${x.wl != null ? x.wl.toFixed(2) + ' ✓' : 'not read'} · K/D ${x.kd != null ? x.kd.toFixed(2) + ' ✓' : 'not read'}`;
 // The player's agreement and any checklist warnings they sent despite, stamped by the server.
 const sentBlock = (x, staffView) => {
   const s = x?.sent;
@@ -415,6 +417,15 @@ function viewEditor(check, seasons, mode) {
   };
   store.set('rv-new-player', '');
   const tagged = r => !!r.id && m.files.some(n => seasonOfFile(n) === r.id);
+  // Scan seasons: W/L and K/D come only from a Combat Record screenshot the site has read.
+  const mustScan = r => needsScan(settings, r.title_id, r.label);
+  const scanned = r => r.id ? scanFor(r, m.files) : null;
+  const locked = r => !staff && mustScan(r);
+  const applyScan = r => {
+    const x = locked(r) && scanned(r);
+    const want = x ? [x.wins, x.losses, scanKd(x)] : [null, null, null];
+    if (locked(r) && (r.wins !== want[0] || r.losses !== want[1] || (r.kd == null ? null : Number(r.kd)) !== want[2])) { [r.wins, r.losses, r.kd] = want; S.dirty = true; }
+  };
   const proven = r => !!r.evidence_url || tagged(r);
   const blank = r => !String(r.label || '').trim() && r.peak_rank === 'Unknown' && r.wins == null && r.losses == null && r.kd == null && !r.evidence_url && !tagged(r);
   let filesBox = null;
@@ -431,8 +442,10 @@ function viewEditor(check, seasons, mode) {
   const checklistBox = el('div');
   const checklist = g => playerChecklist({ player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, extras: m.extras,
     seasons: m.rows.filter(r => !blank(r)).map(r => ({ ...toInput(r), verified: true })) }, g);
+  const scanRows = () => m.rows.filter(r => !blank(r)).map(r => ({ ...r, title_id: r.title_id || checkTitle }));
+  const scanItems = () => (settings.scanSeasons || []).length ? (g => g.length ? g.map(t => ({ ok: false, text: t })) : [{ ok: true, text: `Combat Record screenshots read for ${settings.scanSeasons.join(' and ')}` }])(scanGaps(scanRows(), m.files, settings, checkTitle, m.extras)) : [];
   const drawChecklist = () => {
-    const items = checklist(m.requested_group), bad = items.filter(i => !i.ok);
+    const items = [...checklist(m.requested_group), ...scanItems()], bad = items.filter(i => !i.ok);
     const fits = bad.length ? ['C', 'B', 'A'].filter(g => g !== m.requested_group && checklist(g).every(i => i.ok)).map(g => dn(g, settings)) : [];
     checklistBox.replaceChildren(
       el('p', { class: bad.length ? 'warn' : 'good' }, bad.length ? `${bad.length} item${bad.length === 1 ? '' : 's'} to check for ${dn(m.requested_group, settings)}` : `Looks good for ${dn(m.requested_group, settings)} so far`),
@@ -462,7 +475,10 @@ function viewEditor(check, seasons, mode) {
   // Per-season screenshot: the file name carries the season id, so screening knows which season it proves.
   const seasonProof = r => {
     const mine = m.files.filter(n => seasonOfFile(n) === r.id);
-    const status = el('span', { class: proven(r) ? 'muted' : 'warn' }, r.evidence_url ? 'Proof link added' : mine.length ? `${mine.length} screenshot${mine.length === 1 ? '' : 's'} attached` : 'No proof yet');
+    const x = mustScan(r) ? scanned(r) : null;
+    const status = mustScan(r)
+      ? el('span', { class: x ? 'good' : 'warn' }, x ? `🔒 Read from your screenshot: ${scanLine(x)}` : `Needs a Combat Record screenshot with Season ${two(seasonNumber(r.label) ?? '?')} selected (Ranked Play)`)
+      : el('span', { class: proven(r) ? 'muted' : 'warn' }, r.evidence_url ? 'Proof link added' : mine.length ? `${mine.length} screenshot${mine.length === 1 ? '' : 's'} attached` : 'No proof yet');
     if (!r.id) return el('span', {}, status, el('span', { class: 'muted' }, ' · save the draft to attach a screenshot'));
     const input = el('input', { type: 'file', accept: 'image/*,video/*', multiple: true, class: 'vh', id: 'sp-' + r.id });
     input.onchange = async () => {
@@ -471,19 +487,37 @@ function viewEditor(check, seasons, mode) {
       for (const f of list) {
         if (left <= 0) { toast(`This submission already has ${MAX_FILES} files. Delete some, or use a Twitch/YouTube link.`, true); break; }
         if (f.size > MAX_FILE) { toast(`${f.name} is over 50 MB. Trim the video or share a link instead.`, true); continue; }
+        let tag = '';
+        if (mustScan(r) && /^image\//.test(f.type)) {
+          status.textContent = 'Reading screenshot… (first time can take a few seconds)';
+          const want = seasonNumber(r.label);
+          let x;
+          try { x = await (await import('./scan.js')).scanFile(f); }
+          catch { x = null; }
+          const wrong = x && x.season != null && x.season !== want;
+          const why = !x ? 'The screenshot reader didn’t load. Check your connection and try again.'
+            : wrong ? `This screenshot shows Season ${two(x.season)}. Open the Season ${two(want)} tab and take it again.`
+            : x.problems.join(' ');
+          if (!x || wrong || !x.ok) {
+            if (!staff) { toast(`${f.name}: not accepted. ${why}`, true); continue; }
+            toast(`${f.name}: couldn’t confirm it (${why}) Uploaded without a reading.`, true);
+          } else tag = scanTag(x) + '--';
+        }
         status.textContent = 'Uploading…';
         const safe = f.name.replace(/[^\w.-]+/g, '_').slice(-80) || 'file';
-        const { error } = await sb.storage.from('evidence').upload(`${m.league_id}/${m.id}/${Date.now()}--season-${r.id}--${safe}`, f, { contentType: f.type || undefined, upsert: false });
+        const { error } = await sb.storage.from('evidence').upload(`${m.league_id}/${m.id}/${Date.now()}--season-${r.id}--${tag}${safe}`, f, { contentType: f.type || undefined, upsert: false });
         if (error) toast(uploadError(f, error), true); else left--;
       }
       await loadFiles().catch(e => toast(e.message, true));
       filesBox?.reload?.(); drawSeasons();
     };
-    return el('span', {}, status, ' ', input, el('label', { for: 'sp-' + r.id, class: 'btn ghost', style: 'display:inline-flex;padding:2px 8px' }, 'Attach screenshot'));
+    return el('span', {}, status, ' ', input, el('label', { for: 'sp-' + r.id, class: 'btn ghost', style: 'display:inline-flex;padding:2px 8px' }, mustScan(r) ? (x ? 'Replace screenshot' : 'Attach Combat Record screenshot') : 'Attach screenshot'));
   };
   const titleOpts = Object.values(S.titles).sort((a, b) => b.sort - a.sort).map(t => [t.id, t.id.toUpperCase()]);
   const drawSeasons = () => {
     seasonBox.replaceChildren(...m.rows.map((r, i) => {
+      applyScan(r);
+      const lock = locked(r), fixed = lock && !!scanned(r);
       r._badge = el('span', { class: 'badge' });
       const note = el('span');
       const setStamp = () => {
@@ -497,12 +531,12 @@ function viewEditor(check, seasons, mode) {
       const on = (k, f = v => v) => e => { r[k] = f(e.target.type === 'checkbox' ? e.target.checked : e.target.value); dirty(); setStamp(); refresh(); };
       return el('div', { class: 'season' },
         el('label', {}, 'Title & season', el('div', { style: 'display:flex;gap:6px;margin-top:4px' },
-          el('select', { 'aria-label': 'Title', style: 'width:auto;flex:none', value: r.title_id, onchange: e => { r.title_id = e.target.value; if (!ranksOf(r.title_id).includes(r.peak_rank)) r.peak_rank = 'Unknown'; dirty(); drawSeasons(); } }, opts(titleOpts, r.title_id)),
-          el('input', { value: r.label, maxlength: 32, placeholder: 'S1', 'aria-label': 'Season', oninput: on('label') }))),
+          el('select', { 'aria-label': 'Title', style: 'width:auto;flex:none', value: r.title_id, disabled: fixed, onchange: e => { r.title_id = e.target.value; if (!ranksOf(r.title_id).includes(r.peak_rank)) r.peak_rank = 'Unknown'; dirty(); drawSeasons(); } }, opts(titleOpts, r.title_id)),
+          el('input', { value: r.label, maxlength: 32, placeholder: 'S1', 'aria-label': 'Season', disabled: fixed, oninput: on('label'), onchange: () => drawSeasons() }))),
         el('label', { class: 'rk' }, 'Peak rank', el('select', { value: r.peak_rank, onchange: on('peak_rank') }, opts(ranksOf(r.title_id), r.peak_rank))),
-        el('label', {}, 'Wins', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.wins ?? '', oninput: on('wins', intOrNull) })),
-        el('label', {}, 'Losses', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.losses ?? '', oninput: on('losses', intOrNull) })),
-        el('label', {}, 'Overall K/D', el('input', { type: 'number', min: 0, max: 20, step: 0.01, inputmode: 'decimal', placeholder: '1.05', value: r.kd ?? '', oninput: on('kd', v => v === '' ? null : Number(v)) })),
+        el('label', {}, 'Wins', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.wins ?? '', disabled: lock, placeholder: lock ? 'From screenshot' : null, oninput: on('wins', intOrNull) })),
+        el('label', {}, 'Losses', el('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', value: r.losses ?? '', disabled: lock, placeholder: lock ? 'From screenshot' : null, oninput: on('losses', intOrNull) })),
+        el('label', {}, 'Overall K/D', el('input', { type: 'number', min: 0, max: 20, step: 0.01, inputmode: 'decimal', placeholder: lock ? 'From screenshot' : '1.05', value: r.kd ?? '', disabled: lock, oninput: on('kd', v => v === '' ? null : Number(v)) })),
         el('button', { class: 'rm', 'aria-label': 'Remove season ' + (i + 1), onclick: () => { if (!r.id && !r.label && r.wins == null || confirm('Remove this season?')) { if (r.id) m.removed.push(r.id); m.rows.splice(i, 1); dirty(); drawSeasons(); } } }, '× Remove'),
         el('label', { class: 'wide' }, 'Proof link (Twitch clip, YouTube, Discord message)',
           el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: on('evidence_url', v => v.trim()) })),
@@ -629,6 +663,8 @@ function viewEditor(check, seasons, mode) {
         const gaps = seasonGaps(toInput(r), null);
         if (gaps.length) throw new Error(`${r.label.trim() || 'Season row ' + (i + 1)}: add ${gaps.join(', ')}.${!r.id && gaps.some(g => g.startsWith('proof')) ? ' Save the draft first to attach a screenshot.' : ''}`);
       }
+      const scanMiss = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras);
+      if (scanMiss.length) throw new Error(scanMiss[0]);
       if (!agree.checked) throw new Error('Tick the box to agree to the declaration before sending.');
       const warned = checklist(m.requested_group).filter(i => !i.ok);
       if (warned.length && !confirm(`Your checklist still shows ${warned.length} problem${warned.length === 1 ? '' : 's'}:\n\n${warned.map(w => '• ' + w.text).join('\n')}\n\nStaff will see that you were warned. Send anyway?`)) return;
@@ -707,7 +743,7 @@ function viewEditor(check, seasons, mode) {
           seasonBox,
           el('div', { class: 'actions' }, el('button', { class: 'ghost', onclick: () => { m.rows.push(blankRow(checkTitle)); dirty(); drawSeasons(); } }, 'Add season'))),
         card('Screenshots & video',
-          m.id ? (filesBox = filesBlock({ id: m.id, league_id: m.league_id }, true, { seasons: () => m.rows.filter(r => r.id && r.label.trim()).map(r => [r.id, seasonName(r, checkTitle)]), onChange: async () => { await loadFiles(); drawSeasons(); } })) : el('p', { class: 'muted' }, 'Save first, then attach screenshots or phone recordings.')),
+          m.id ? (filesBox = filesBlock({ id: m.id, league_id: m.league_id }, true, { seasons: () => m.rows.filter(r => r.id && r.label.trim()).map(r => [r.id, seasonName(r, checkTitle)]), taggable: () => m.rows.filter(r => r.id && r.label.trim() && !locked(r)).map(r => [r.id, seasonName(r, checkTitle)]), onChange: async () => { await loadFiles(); drawSeasons(); } })) : el('p', { class: 'muted' }, 'Save first, then attach screenshots or phone recordings.')),
         staff ? null : card('Your checklist', checklistBox), declCard,
         el('div', { class: 'actions' }, actions)),
       staff ? el('aside', { class: 'card' }, preview) : null));
@@ -725,20 +761,21 @@ function filesBlock(c, editable, hooks = {}) {
     grid.replaceChildren(...files.map((f, i) => {
       const url = urls[i]?.signedUrl, img = /\.(png|jpe?g|webp|gif)$/i.test(f.name);
       const shown = fileLabel(f.name), tag = seasonOfFile(f.name);
-      const seasonList = hooks.seasons ? hooks.seasons() : [];
+      const seasonList = hooks.seasons ? hooks.seasons() : [], tagList = hooks.taggable ? hooks.taggable() : seasonList, read = scanOfFile(f.name);
       const tagName = tag ? (seasonList.find(s => s[0] === tag)?.[1] || 'a season') : null;
       return el('div', { class: 'file' },
         el('a', { href: url || '#', target: '_blank', rel: 'noopener' }, img && url ? el('img', { src: url, alt: shown, loading: 'lazy' }) : el('div', { class: 'ph' }, /\.(mp4|mov|webm)$/i.test(f.name) ? '▶ Video' : 'File')),
         el('div', { class: 'meta' }, el('span', { title: shown }, shown),
           tagName ? el('span', { class: 'small muted' }, 'Proof for ' + tagName) : null,
-          editable && !tag && seasonList.length ? el('select', { 'aria-label': 'Use as proof for a season', style: 'width:auto', onchange: async e => {
+          read ? el('span', { class: 'small good' }, 'Read by RankVerify: ' + scanLine(read)) : null,
+          editable && !tag && tagList.length ? el('select', { 'aria-label': 'Use as proof for a season', style: 'width:auto', onchange: async e => {
             const sid = e.target.value; if (!sid) return;
             try {
               must(await sb.storage.from('evidence').copy(`${prefix}/${f.name}`, `${prefix}/${Date.now()}--season-${sid}--${shown}`));
               must(await sb.storage.from('evidence').remove([`${prefix}/${f.name}`]));
               await load(); await hooks.onChange?.();
             } catch (err) { toast(err.message, true); }
-          } }, el('option', { value: '' }, 'Proof for…'), seasonList.map(([id, nm]) => el('option', { value: id }, nm))) : null,
+          } }, el('option', { value: '' }, 'Proof for…'), tagList.map(([id, nm]) => el('option', { value: id }, nm))) : null,
           editable ? el('button', { class: 'ghost', 'aria-label': 'Delete ' + shown, onclick: async () => {
             if (!confirm('Delete ' + shown + '?')) return;
             try { must(await sb.storage.from('evidence').remove([`${prefix}/${f.name}`])); await load(); await hooks.onChange?.(); } catch (e) { toast(e.message, true); }
@@ -1031,6 +1068,7 @@ function viewPolicy() {
     kdReview: el('input', { type: 'number', min: 0, step: 0.05, value: s.kdReview || '', placeholder: 'Off' }),
     reviewOnly: el('input', { value: (s.reviewOnly || []).join(', '), placeholder: 'BO7 S4' }),
     countSeasons: el('input', { value: (s.countSeasons || []).join(', '), placeholder: 'Blank = every season of the ticked titles' }),
+    scanSeasons: el('input', { value: (s.scanSeasons || []).join(', '), placeholder: 'Blank = off' }),
     declarations: el('textarea', { rows: 3, value: (s.declarations || []).map(d => d.label).join('\n'), placeholder: 'Active or former CCL or U18 player' }),
     announcement: el('textarea', { rows: 14, value: s.announcement || '', placeholder: '# Season 1\nBuy-ins, format, dates… (headings with #, lists with -, **bold**)' }),
   };
@@ -1092,7 +1130,7 @@ function viewPolicy() {
       capB: f.capB.value, capC: f.capC.value, minB: n(f.minB.value), minC: n(f.minC.value),
       minCombinedB: n(f.minCombinedB.value) || 0, minCombinedC: n(f.minCombinedC.value) || 0,
       minS: n(f.minS.value), threshold: n(f.threshold.value), kdReview: n(f.kdReview.value) || 0,
-      reviewOnly: list(f.reviewOnly.value), countSeasons: list(f.countSeasons.value),
+      reviewOnly: list(f.reviewOnly.value), countSeasons: list(f.countSeasons.value), scanSeasons: list(f.scanSeasons.value),
       countTitles: countTitles.length ? countTitles : [cur.value], declarations, rules,
       announcement: f.announcement.value.slice(0, 8000),
     };
@@ -1112,6 +1150,7 @@ function viewPolicy() {
       el('label', {}, 'Current title (new checks and submissions use this)', cur), titleChange,
       el('p', { class: 'muted small', style: 'margin:12px 0 4px' }, 'Titles whose seasons count toward eligibility'), countBox,
       el('label', { style: 'margin-top:12px' }, 'Only count these seasons (comma separated, e.g. BO7 S2, BO7 S3)', f.countSeasons),
+      el('label', { style: 'margin-top:12px' }, 'Require a Combat Record screenshot the site reads (comma separated, e.g. BO7 S2, BO7 S3). Players can’t type W/L or K/D for these, and can’t send until the screenshot shows the right season tab.', f.scanSeasons),
       el('label', { style: 'margin-top:12px' }, 'Review-only seasons (shown and flagged, never counted)', f.reviewOnly)),
     card('Divisions',
       el('div', { class: 'grid' }, el('label', {}, 'Top division name (no rank cap)', names.A), el('label', {}, 'Middle division name', names.B), el('label', {}, 'Lowest division name', names.C)),

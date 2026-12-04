@@ -11,7 +11,7 @@ const RANKS = ['Unknown', ...['Bronze', 'Silver', 'Gold', 'Platinum', 'Diamond',
 const DEFAULT_SETTINGS = {
   names: { A: 'Group A', B: 'Group B', C: 'Group C' },
   capB: 'Crimson III', capC: 'Diamond III', minB: 100, minC: 150, minS: 2, minCombinedB: 0, minCombinedC: 0, threshold: 65, kdReview: 0,
-  reviewOnly: [], countTitles: [], countSeasons: [], rules: { A: {}, B: {}, C: {} }, declarations: [], announcement: '',
+  reviewOnly: [], countTitles: [], countSeasons: [], scanSeasons: [], rules: { A: {}, B: {}, C: {} }, declarations: [], announcement: '',
 };
 const DETAIL_KEYS = ['noHistory', 'cmgUrl', 'cmgLifetime', 'cmgTitle', 'faceitUrl', 'proTitle', 'proLifetime', 'otherAccounts', 'decl'];
 
@@ -50,6 +50,33 @@ function seasonGaps(x, ranks) {
   if (!isCount(x.w) || !isCount(x.l)) gaps.push('W/L');
   if (!x.proof) gaps.push('proof (link or screenshot)');
   return gaps;
+}
+
+const zeroless = k => k.replace(/s0+(\d)/g, 's$1');
+const needsScan = (settings, title, label) => !!label && (withDefaults(settings).scanSeasons || []).map(x => zeroless(seasonKey(x))).includes(zeroless(fullKey(title, label)));
+const seasonNumber = label => { const m = String(label ?? '').match(/(\d+)\s*$/); return m ? Number(m[1]) : null; };
+const scanKd = x => x.deaths > 0 ? Math.round(x.elims / x.deaths * 100) / 100 : null;
+const scanTag = x => `scan-s${String(x.season).padStart(2, '0')}-${x.wins}-${x.losses}-${x.elims}-${x.deaths}-${x.wl != null ? Math.round(x.wl * 100) : 'x'}-${x.kd != null ? Math.round(x.kd * 100) : 'x'}`;
+function scanOfFile(name) {
+  const m = String(name).match(/--season-([0-9a-f-]{36})--scan-s(\d{1,2})-(\d+)-(\d+)-(\d+)-(\d+)-(\d+|x)-(\d+|x)--/i);
+  if (!m) return null;
+  const r = v => v === 'x' ? null : Number(v) / 100;
+  return { seasonId: m[1], season: Number(m[2]), wins: Number(m[3]), losses: Number(m[4]), elims: Number(m[5]), deaths: Number(m[6]), wl: r(m[7]), kd: r(m[8]), file: name };
+}
+function scanFor(row, files) {
+  const want = seasonNumber(row.label);
+  return (files || []).filter(n => !row.id || String(n).includes(`--season-${row.id}--`)).sort().reverse().map(scanOfFile).find(x => x && x.seasonId === row.id && x.season === want) || null;
+}
+function scanGaps(rows, files, settings, checkTitle, extras) {
+  const s = withDefaults(settings), out = [];
+  for (const need of s.scanSeasons || []) {
+    const row = (rows || []).find(r => zeroless(fullKey(r.title_id || checkTitle, r.label)) === zeroless(seasonKey(need)));
+    if (!row) { if (!extras?.noHistory) out.push(`${need}: add this season and attach your Combat Record screenshot with Season ${String(seasonNumber(need)).padStart(2, '0')} selected.`); continue; }
+    const scan = scanFor(row, files), name = String(row.label).trim();
+    if (!scan) { out.push(`${name}: attach a Combat Record screenshot with Season ${String(seasonNumber(row.label)).padStart(2, '0')} selected. The site has to read it before you can send.`); continue; }
+    if (row.wins !== scan.wins || row.losses !== scan.losses || (row.kd == null ? null : Number(row.kd)) !== scanKd(scan)) out.push(`${name}: wins, losses and K/D must match your screenshot (${scan.wins}–${scan.losses}, K/D ${scanKd(scan)}).`);
+  }
+  return out;
 }
 
 const SEND_BACK = [
@@ -500,7 +527,7 @@ async function playerSend(user: any, body: any) {
   const { data: owner } = await db.from('players').select('user_id').eq('id', c.player_id).maybeSingle();
   if (!who || owner?.user_id !== user.id) throw new HttpError(403, 'This is not your submission.');
   if (c.status !== 'player_draft') throw new HttpError(409, 'Already sent to staff.');
-  const { data: rows } = await db.from('check_seasons').select('id,title_id,label,peak_rank,wins,losses,evidence_url').eq('check_id', c.id).order('position');
+  const { data: rows } = await db.from('check_seasons').select('id,title_id,label,peak_rank,wins,losses,kd,evidence_url').eq('check_id', c.id).order('position');
   const files = await proofFiles(c);
   if (!rows?.length && !c.extras?.noHistory) throw new HttpError(400, 'Add at least one season, or tick "I have no ranked history to show".');
   const gaps = (rows ?? []).map((r: any, i: number) => {
@@ -508,11 +535,14 @@ async function playerSend(user: any, body: any) {
     return miss.length ? `${String(r.label || '').trim() || 'Season ' + (i + 1)}: add ${miss.join(', ')}.` : null;
   }).filter(Boolean);
   if (gaps.length) throw new HttpError(400, gaps.slice(0, 3).join(' '));
-  if (body.agree !== true) throw new HttpError(400, 'Tick the box to agree to the declaration before sending.');
   const [{ data: lg }, { data: ttl }] = await Promise.all([
     db.from('leagues').select('name,settings').eq('id', c.league_id).single(),
     db.from('titles').select('ranks').eq('id', c.title_id).single(),
   ]);
+  // Scan seasons: each needs a screenshot the site read with the right season tab, and W/L and K/D exactly as read.
+  const scanMiss = scanGaps(rows ?? [], files, lg?.settings ?? {}, c.title_id, c.extras);
+  if (scanMiss.length) throw new HttpError(400, scanMiss.slice(0, 2).join(' '));
+  if (body.agree !== true) throw new HttpError(400, 'Tick the box to agree to the declaration before sending.');
   // The player's agreement and their checklist at send time, stamped by the server so neither can be edited from the site.
   const { sent: _old, ...extras } = c.extras ?? {};
   const list = playerChecklist({ title: c.title_id, ranks: ttl?.ranks, settings: lg?.settings ?? {}, extras,
