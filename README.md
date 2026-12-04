@@ -108,11 +108,12 @@ In the SQL Editor, run these in order (each once):
 
 For the seasons listed under *Policy → Require a Combat Record screenshot* (BO7 S2 and S3 to start):
 
-- The player attaches a screenshot of **Combat Record → Ranked Play** with that season's tab selected. The site reads it on their device (nothing is sent anywhere else): the selected tab, wins, losses, eliminations, deaths, and the W/L and K/D ratios.
+- The player attaches a screenshot (or a video file) of **Combat Record → Ranked Play** with that season's tab selected. For videos, the site steps through the frames until it finds that season. The site reads it on their device (nothing is sent anywhere else): the selected tab, wins, losses, eliminations, deaths, and the W/L and K/D ratios.
 - It checks the math: wins ÷ losses must match the W/L shown, eliminations ÷ deaths must match the K/D shown, and wins + losses can't be more than games played.
 - **Wrong season, Lifetime selected, not Ranked Play, unreadable, or math that doesn't add up → the screenshot is refused** and the player is told what to fix.
 - When it passes, wins, losses and K/D fill in automatically and **lock**. Players can't type them for these seasons.
 - *Send to staff* stays blocked until every required season has a passing screenshot. The server checks this again when the player sends.
+- **Clip links (Twitch, YouTube, Discord):** can't be read automatically. A link lets the player send without a read screenshot and type W/L and K/D themselves, but the submission is flagged "clip link only" so staff check those numbers against the clip by hand.
 - Staff see "Read by RankVerify: Season 02 · 93–70 · …" under each read screenshot. Staff still verify each season themselves: a carefully edited image can pass the math, and the Combat Record screen doesn't show the player's Activision ID or peak rank.
 
 Tips for players: use the original screenshot (not a resized or cropped copy), keep the cursor off the season tabs, and include the whole screen.

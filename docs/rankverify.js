@@ -78,18 +78,24 @@ export function scanFor(row, files) {
   const want = seasonNumber(row.label);
   return (files || []).filter(n => !row.id || String(n).includes(`--season-${row.id}--`)).sort().reverse().map(scanOfFile).find(x => x && x.seasonId === row.id && x.season === want) || null;
 }
-// What stops a submission being sent: every scan season listed, each with a matching read screenshot,
-// and W/L and K/D exactly as read. rows: { id, title_id, label, wins, losses, kd }.
+// What stops a submission being sent: every scan season listed, each with a matching read screenshot
+// (or, failing that, a proof link staff check by hand), and W/L and K/D exactly as read. rows: { id, title_id, label, wins, losses, kd }.
 export function scanGaps(rows, files, settings, checkTitle, extras) {
   const s = withDefaults(settings), out = [];
   for (const need of s.scanSeasons || []) {
     const row = (rows || []).find(r => zeroless(fullKey(r.title_id || checkTitle, r.label)) === zeroless(seasonKey(need)));
     if (!row) { if (!extras?.noHistory) out.push(`${need}: add this season and attach your Combat Record screenshot with Season ${String(seasonNumber(need)).padStart(2, '0')} selected.`); continue; }
     const scan = scanFor(row, files), name = String(row.label).trim();
-    if (!scan) { out.push(`${name}: attach a Combat Record screenshot with Season ${String(seasonNumber(row.label)).padStart(2, '0')} selected. The site has to read it before you can send.`); continue; }
+    if (!scan) { if (!row.evidence_url) out.push(`${name}: attach a Combat Record screenshot or video with Season ${String(seasonNumber(row.label)).padStart(2, '0')} selected (the site has to read it), or paste a clip link for staff to check.`); continue; }
     if (row.wins !== scan.wins || row.losses !== scan.losses || (row.kd == null ? null : Number(row.kd)) !== scanKd(scan)) out.push(`${name}: wins, losses and K/D must match your screenshot (${scan.wins}–${scan.losses}, K/D ${scanKd(scan)}).`);
   }
   return out;
+}
+
+// Scan seasons backed only by a proof link: nothing was read, so staff must check them by hand.
+export function scanManual(rows, files, settings, checkTitle) {
+  return (rows || []).filter(r => r.evidence_url && needsScan(settings, r.title_id || checkTitle, r.label) && !scanFor(r, files))
+    .map(r => `${String(r.label).trim()}: clip link only, not read by the site. Staff will check W/L and K/D against it by hand.`);
 }
 
 // Pre-worded findings staff pick when sending a submission back. season: true = tied to one season.

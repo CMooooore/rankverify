@@ -196,3 +196,42 @@ export async function scanFile(file) {
   const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(bmp, 0, 0);
   return analyze(ctx.getImageData(0, 0, c.width, c.height), browserOcr);
 }
+
+// file: a video File. Steps through it and returns the first frame that reads cleanly with
+// season `want` selected (that frame's analyze() result), or the best failed attempt.
+// onProgress(i, n) is called before each frame.
+export async function scanVideo(file, want, onProgress) {
+  const url = URL.createObjectURL(file), v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = url;
+  try {
+    await new Promise((ok, bad) => { v.onloadedmetadata = ok; v.onerror = () => bad(new Error('This video format can’t be read here.')); });
+    // iPhones only load video data once playback starts; a muted inline play is allowed.
+    await v.play().then(() => v.pause()).catch(() => {});
+    const dur = Number.isFinite(v.duration) ? v.duration : 0;
+    const n = Math.max(1, Math.min(40, Math.floor(dur / 1.5)));
+    const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    let last = null, lastFrame = null;
+    for (let i = 0; i < n; i++) {
+      onProgress?.(i + 1, n);
+      const t = n === 1 ? 0 : (dur - 0.1) * i / (n - 1);
+      await new Promise(ok => { v.onseeked = ok; v.currentTime = t; });
+      ctx.drawImage(v, 0, 0);
+      const img = ctx.getImageData(0, 0, c.width, c.height);
+      // Skip frames that haven't changed (a held screen), so long clips stay quick.
+      if (lastFrame && sameFrame(lastFrame, img)) continue;
+      lastFrame = img;
+      const r = await analyze(img, browserOcr);
+      if (r.ok && r.season === want) return r;
+      if (r.season != null) last = r.season === want ? r : (last || r);
+    }
+    const r = last || { ok: false, problems: [] };
+    if (r.season != null && r.season !== want) r.problems = [`The video shows Season ${String(r.season).padStart(2, '0')}, not Season ${String(want).padStart(2, '0')}.`, ...(r.problems || [])];
+    return { ...r, ok: false };
+  } finally { URL.revokeObjectURL(url); }
+}
+function sameFrame(a, b) {
+  let diff = 0, n = 0;
+  for (let i = 0; i < a.data.length; i += 4 * 97) { n++; if (Math.abs(a.data[i] - b.data[i]) + Math.abs(a.data[i + 1] - b.data[i + 1]) + Math.abs(a.data[i + 2] - b.data[i + 2]) > 30) diff++; }
+  return diff / n < 0.01;
+}

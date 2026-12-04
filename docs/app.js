@@ -1,6 +1,6 @@
 // Pinned to an exact version so a changed copy on the CDN can't slip in. Update deliberately.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanOfFile, seasonNumber } from './rankverify.js';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanManual, scanOfFile, seasonNumber } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -420,7 +420,8 @@ function viewEditor(check, seasons, mode) {
   // Scan seasons: W/L and K/D come only from a Combat Record screenshot the site has read.
   const mustScan = r => needsScan(settings, r.title_id, r.label);
   const scanned = r => r.id ? scanFor(r, m.files) : null;
-  const locked = r => !staff && mustScan(r);
+  // A clip link unlocks typing (staff check it by hand); a read screenshot always wins.
+  const locked = r => !staff && mustScan(r) && (!!scanned(r) || !r.evidence_url);
   const applyScan = r => {
     const x = locked(r) && scanned(r);
     const want = x ? [x.wins, x.losses, scanKd(x)] : [null, null, null];
@@ -443,7 +444,11 @@ function viewEditor(check, seasons, mode) {
   const checklist = g => playerChecklist({ player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, extras: m.extras,
     seasons: m.rows.filter(r => !blank(r)).map(r => ({ ...toInput(r), verified: true })) }, g);
   const scanRows = () => m.rows.filter(r => !blank(r)).map(r => ({ ...r, title_id: r.title_id || checkTitle }));
-  const scanItems = () => (settings.scanSeasons || []).length ? (g => g.length ? g.map(t => ({ ok: false, text: t })) : [{ ok: true, text: `Combat Record screenshots read for ${settings.scanSeasons.join(' and ')}` }])(scanGaps(scanRows(), m.files, settings, checkTitle, m.extras)) : [];
+  const scanItems = () => {
+    if (!(settings.scanSeasons || []).length) return [];
+    const gaps = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras), manual = scanManual(scanRows(), m.files, settings, checkTitle);
+    return [...gaps, ...manual].map(t => ({ ok: false, text: t })).concat(gaps.length || manual.length ? [] : [{ ok: true, text: `Combat Record read for ${settings.scanSeasons.join(' and ')}` }]);
+  };
   const drawChecklist = () => {
     const items = [...checklist(m.requested_group), ...scanItems()], bad = items.filter(i => !i.ok);
     const fits = bad.length ? ['C', 'B', 'A'].filter(g => g !== m.requested_group && checklist(g).every(i => i.ok)).map(g => dn(g, settings)) : [];
@@ -477,7 +482,7 @@ function viewEditor(check, seasons, mode) {
     const mine = m.files.filter(n => seasonOfFile(n) === r.id);
     const x = mustScan(r) ? scanned(r) : null;
     const status = mustScan(r)
-      ? el('span', { class: x ? 'good' : 'warn' }, x ? `🔒 Read from your screenshot: ${scanLine(x)}` : `Needs a Combat Record screenshot with Season ${two(seasonNumber(r.label) ?? '?')} selected (Ranked Play)`)
+      ? el('span', { class: x ? 'good' : 'warn' }, x ? `🔒 Read from your screenshot: ${scanLine(x)}` : r.evidence_url ? 'Clip link only: type your W/L and K/D. Staff will check them against the clip by hand. A screenshot or video the site can read is faster.' : `Needs a Combat Record screenshot or video with Season ${two(seasonNumber(r.label) ?? '?')} selected (Ranked Play), or a clip link`)
       : el('span', { class: proven(r) ? 'muted' : 'warn' }, r.evidence_url ? 'Proof link added' : mine.length ? `${mine.length} screenshot${mine.length === 1 ? '' : 's'} attached` : 'No proof yet');
     if (!r.id) return el('span', {}, status, el('span', { class: 'muted' }, ' · save the draft to attach a screenshot'));
     const input = el('input', { type: 'file', accept: 'image/*,video/*', multiple: true, class: 'vh', id: 'sp-' + r.id });
@@ -488,7 +493,15 @@ function viewEditor(check, seasons, mode) {
         if (left <= 0) { toast(`This submission already has ${MAX_FILES} files. Delete some, or use a Twitch/YouTube link.`, true); break; }
         if (f.size > MAX_FILE) { toast(`${f.name} is over 50 MB. Trim the video or share a link instead.`, true); continue; }
         let tag = '';
-        if (mustScan(r) && /^image\//.test(f.type)) {
+        const video = /^video\//.test(f.type);
+        if (mustScan(r) && video) {
+          const want = seasonNumber(r.label);
+          let x = null;
+          try { x = await (await import('./scan.js')).scanVideo(f, want, (i, n) => { status.textContent = `Reading video… frame ${i} of ${n}`; }); }
+          catch { x = null; }
+          if (x?.ok) tag = scanTag(x) + '--';
+          else toast(`${f.name}: couldn’t find a clear Combat Record frame with Season ${two(want)} selected, so it’s attached as extra proof only. ${x?.problems?.[0] || ''}`, true);
+        } else if (mustScan(r) && /^image\//.test(f.type)) {
           status.textContent = 'Reading screenshot… (first time can take a few seconds)';
           const want = seasonNumber(r.label);
           let x;
@@ -539,7 +552,7 @@ function viewEditor(check, seasons, mode) {
         el('label', {}, 'Overall K/D', el('input', { type: 'number', min: 0, max: 20, step: 0.01, inputmode: 'decimal', placeholder: lock ? 'From screenshot' : '1.05', value: r.kd ?? '', disabled: lock, oninput: on('kd', v => v === '' ? null : Number(v)) })),
         el('button', { class: 'rm', 'aria-label': 'Remove season ' + (i + 1), onclick: () => { if (!r.id && !r.label && r.wins == null || confirm('Remove this season?')) { if (r.id) m.removed.push(r.id); m.rows.splice(i, 1); dirty(); drawSeasons(); } } }, '× Remove'),
         el('label', { class: 'wide' }, 'Proof link (Twitch clip, YouTube, Discord message)',
-          el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: on('evidence_url', v => v.trim()) })),
+          el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: on('evidence_url', v => v.trim()), onchange: () => drawSeasons() })),
         staff ? el('label', { class: 'vcell' }, el('input', { type: 'checkbox', checked: r.verified, onchange: e => {
           if (e.target.checked && !proven(r)) { e.target.checked = false; toast(`Add a proof link or attach a screenshot to ${r.label.trim() || 'this season'} before ticking Verified.`, true); return; }
           on('verified')(e);
@@ -666,7 +679,7 @@ function viewEditor(check, seasons, mode) {
       const scanMiss = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras);
       if (scanMiss.length) throw new Error(scanMiss[0]);
       if (!agree.checked) throw new Error('Tick the box to agree to the declaration before sending.');
-      const warned = checklist(m.requested_group).filter(i => !i.ok);
+      const warned = [...checklist(m.requested_group).filter(i => !i.ok), ...scanManual(scanRows(), m.files, settings, checkTitle).map(text => ({ text }))];
       if (warned.length && !confirm(`Your checklist still shows ${warned.length} problem${warned.length === 1 ? '' : 's'}:\n\n${warned.map(w => '• ' + w.text).join('\n')}\n\nStaff will see that you were warned. Send anyway?`)) return;
       if (!confirm('Send to staff? You can’t edit it after this unless staff send it back.')) return;
       const id = await save(); await api('player_send', { check_id: id, agree: true }); toast('Sent to staff.'); reopenAt(id);
