@@ -98,16 +98,22 @@ function readTabs(img, words, photo) {
       }
     }
   }
-  const lined = slots.filter(s => lines.some(l => overlap(l, s.box) >= (s.box.x1 - s.box.x0) * 0.5));
-  let sel = null;
-  if (lined.length === 1) sel = lined[0];
-  else if (lined.length > 1) sel = lined.map(s => [s, whiteShare(img, s.box)]).sort((a, b) => b[1] - a[1])[0][0];
-  else if (lines.length) {
-    // An underline under no tab the OCR read: that's the selected tab (its text glows, so it's often misread).
-    const l = lines.sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0))[0];
-    const near = l.x0 > Math.min(...slots.map(s => s.box.x0)) - h * 12 && l.x1 < Math.max(...slots.map(s => s.box.x1)) + h * 12;
-    if (near) { sel = { life: false, num: null, box: { x0: l.x0, x1: l.x1, y0, y1 }, white: true, found: 'underline' }; slots.push(sel); slots.sort((a, b) => a.box.x0 - b.box.x0); }
+  // Candidates: underlined tabs the OCR read, plus underlines under text it didn't read (the selected tab glows,
+  // so its text is often misread). More than one (the cursor underlines the tab it's over): the whitest wins.
+  // Underlines more than ~2 tabs beyond the row aren't tabs.
+  const xs = slots.map(s => s.box.x0).sort((a, b) => a - b), step = xs.length > 1 ? xs.slice(1).map((x, i) => x - xs[i]).sort((a, b) => a - b)[Math.floor((xs.length - 1) / 2)] : h * 10;
+  const lmin = xs[0] - step * 2.5, lmax = Math.max(...slots.map(s => s.box.x1)) + step * 2.5;
+  const cands = slots.filter(s => lines.some(l => overlap(l, s.box) >= (s.box.x1 - s.box.x0) * 0.5));
+  const firstSeason = Math.min(...slots.filter(s => !s.life).map(s => s.box.x0));
+  for (const l of lines) {
+    const w = l.x1 - l.x0;
+    if (l.x0 < lmin || l.x1 > lmax || slots.some(s => overlap(l, s.box) >= w * 0.3) || cands.some(c => overlap(l, c.box) > 0)) continue;
+    // Lifetime is always the first tab: an underline left of every season tab is Lifetime's.
+    const life = l.x1 <= firstSeason && !slots.some(s => s.life);
+    cands.push({ life, num: null, box: { x0: l.x0, x1: l.x1, y0, y1 }, white: true, found: 'underline' });
   }
+  let sel = cands.length ? cands.map(s => [s, whiteShare(img, s.box)]).sort((a, b) => b[1] - a[1])[0][0] : null;
+  if (sel && !slots.includes(sel)) { slots.push(sel); slots.sort((a, b) => a.box.x0 - b.box.x0); }
   if (sel && photo) sel.white = true;
   if (!sel) sel = slots.find(s => s.white);
   // Glow or an underline under the selected tab can pull its white share under half; it still stands out from the rest.
