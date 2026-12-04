@@ -67,13 +67,18 @@ function scanFor(row, files) {
   const want = seasonNumber(row.label);
   return (files || []).filter(n => !row.id || String(n).includes(`--season-${row.id}--`)).sort().reverse().map(scanOfFile).find(x => x && x.seasonId === row.id && x.season === want) || null;
 }
+const photoFor = (row, files) => !!row.id && (files || []).some(n => String(n).includes(`--season-${row.id}--photo--`));
+function photoManual(rows, files, settings, checkTitle) {
+  return (rows || []).filter(r => needsScan(settings, r.title_id || checkTitle, r.label) && !scanFor(r, files) && photoFor(r, files))
+    .map(r => `${String(r.label).trim()}: phone photo or video, not read by the site. Staff will check W/L and K/D against it by hand.`);
+}
 function scanGaps(rows, files, settings, checkTitle, extras) {
   const s = withDefaults(settings), out = [];
   for (const need of s.scanSeasons || []) {
     const row = (rows || []).find(r => zeroless(fullKey(r.title_id || checkTitle, r.label)) === zeroless(seasonKey(need)));
     if (!row) { if (!extras?.noHistory) out.push(`${need}: add this season and attach your Combat Record screenshot with Season ${String(seasonNumber(need)).padStart(2, '0')} selected.`); continue; }
     const scan = scanFor(row, files), name = String(row.label).trim();
-    if (!scan) { out.push(`${name}: attach a Combat Record screenshot or video with Season ${String(seasonNumber(row.label)).padStart(2, '0')} selected. The site has to read it before you can send.`); continue; }
+    if (!scan) { if (!photoFor(row, files)) out.push(`${name}: attach a Combat Record screenshot or video with Season ${String(seasonNumber(row.label)).padStart(2, '0')} selected. The site has to read it before you can send.`); continue; }
     if (row.wins !== scan.wins || row.losses !== scan.losses || (row.kd == null ? null : Number(row.kd)) !== scanKd(scan)) out.push(`${name}: wins, losses and K/D must match your screenshot (${scan.wins}–${scan.losses}, K/D ${scanKd(scan)}).`);
   }
   return out;
@@ -548,7 +553,7 @@ async function playerSend(user: any, body: any) {
   const { sent: _old, ...extras } = c.extras ?? {};
   const list = playerChecklist({ title: c.title_id, ranks: ttl?.ranks, settings: lg?.settings ?? {}, extras,
     seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: true, proof: hasProof(r, files) })) }, c.requested_group);
-  const warnings = [...list.filter((i: any) => !i.ok).map((i: any) => String(i.text))].map((t: string) => t.slice(0, 200)).slice(0, 10);
+  const warnings = [...list.filter((i: any) => !i.ok).map((i: any) => String(i.text)), ...photoManual(rows ?? [], files, lg?.settings ?? {}, c.title_id)].map((t: string) => t.slice(0, 200)).slice(0, 10);
   const sent = { agreed: true, agreed_at: new Date().toISOString(), agreed_by: who.name, activision_id: c.player_tag, policy: DECLARATION.version, warnings };
   const { error: xerr } = await db.from('checks').update({ extras: { ...extras, sent } }).eq('id', c.id).eq('status', 'player_draft');
   if (xerr) throw xerr;

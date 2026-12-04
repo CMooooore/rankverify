@@ -114,6 +114,7 @@ For the seasons listed under *Policy → Require a Combat Record screenshot* (BO
 - When it passes, wins, losses and K/D fill in automatically and **lock**. Players can't type them for these seasons.
 - *Send to staff* stays blocked until every required season has a passing screenshot. The server checks this again when the player sends.
 - **Links (Twitch, YouTube, Discord)** live in the *Extra proof links* section at the bottom of the form. They're optional and don't count as proof: every season needs a screenshot, and a link never unlocks W/L or K/D. Staff use links to double-check a season that looks off.
+- **Phone photos or videos of a TV/monitor:** the site finds the screen in the photo and tries to read it. If it can't read everything, the photo is still accepted (unless it clearly shows the wrong season or Lifetime), the player types W/L and K/D, and the season is flagged "phone photo or video, not read" so staff check the numbers against it by hand.
 - Staff see "Read by RankVerify: Season 02 · 93–70 · …" under each read screenshot. Staff still verify each season themselves: a carefully edited image can pass the math, and the Combat Record screen doesn't show the player's Activision ID or peak rank.
 
 Tips for players: use the original screenshot (not a resized or cropped copy), keep the cursor off the season tabs, and include the whole screen.

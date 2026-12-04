@@ -63,13 +63,15 @@ function valueBelow(words, label) {
 }
 
 // ---------- the season tab ----------
-function readTabs(img, words) {
+function readTabs(img, words, photo) {
   const tabs = words.filter(w => like(w, 'SEASON') || like(w, 'LIFETIME'));
   if (!tabs.length) return { error: 'tabs' };
   // The tab row is the line with the most tab words.
   let row = [];
   for (const t of tabs) { const same = tabs.filter(u => Math.abs(CY(u) - CY(t)) < H(t) * 0.8); if (same.length > row.length) row = same; }
-  const h = Math.max(...row.map(H)), y0 = Math.min(...row.map(w => w.y0)) - h * 0.4, y1 = Math.max(...row.map(w => w.y1)) + h * 0.4;
+  // Typical tab height and line: the selected tab can read taller (its glow), so use the middle value, not the largest.
+  const mid = a => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
+  const h = mid(row.map(H)), cy = mid(row.map(CY)), y0 = cy - h * 0.9, y1 = cy + h * 0.9;
   // Each slot: the tab word plus its number just to the right.
   const slots = row.sort((a, b) => a.x0 - b.x0).map(t => {
     const life = like(t, 'LIFETIME');
@@ -80,7 +82,39 @@ function readTabs(img, words) {
   });
   // Selected tab = white text. OCR can miss it (a cursor over it, say), so also look for white text
   // in the row that no coloured tab covers.
-  let sel = slots.find(s => s.white);
+  // The selected tab has a cyan underline. Find underline runs under the row; in photos the text colours wash out,
+  // so this is the main signal there. (A tab under the cursor can be underlined too; then the whitest one wins.)
+  const isCyan = ([r, g, b]) => g >= 140 && b >= 140 && r <= Math.min(g, b) - 50;
+  const lines = [];
+  {
+    const ly0 = Math.max(0, Math.floor(cy + h * 0.6)), ly1 = Math.min(img.height, Math.ceil(cy + h * 2.4));
+    const xs0 = Math.max(0, Math.floor(Math.min(...slots.map(s => s.box.x0)) - h * 12)), xs1 = Math.min(img.width, Math.ceil(Math.max(...slots.map(s => s.box.x1)) + h * 12));
+    for (let y = ly0; y < ly1; y++) {
+      let start = -1;
+      for (let x = xs0; x <= xs1; x++) {
+        const on = x < xs1 && isCyan(px(img, x, y));
+        if (on && start < 0) start = x;
+        if (!on && start >= 0) { if (x - start >= h * 2.5) lines.push({ x0: start, x1: x }); start = -1; }
+      }
+    }
+  }
+  const lined = slots.filter(s => lines.some(l => overlap(l, s.box) >= (s.box.x1 - s.box.x0) * 0.5));
+  let sel = null;
+  if (lined.length === 1) sel = lined[0];
+  else if (lined.length > 1) sel = lined.map(s => [s, whiteShare(img, s.box)]).sort((a, b) => b[1] - a[1])[0][0];
+  else if (lines.length) {
+    // An underline under no tab the OCR read: that's the selected tab (its text glows, so it's often misread).
+    const l = lines.sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0))[0];
+    const near = l.x0 > Math.min(...slots.map(s => s.box.x0)) - h * 12 && l.x1 < Math.max(...slots.map(s => s.box.x1)) + h * 12;
+    if (near) { sel = { life: false, num: null, box: { x0: l.x0, x1: l.x1, y0, y1 }, white: true, found: 'underline' }; slots.push(sel); slots.sort((a, b) => a.box.x0 - b.box.x0); }
+  }
+  if (sel && photo) sel.white = true;
+  if (!sel) sel = slots.find(s => s.white);
+  // Glow or an underline under the selected tab can pull its white share under half; it still stands out from the rest.
+  if (!sel) {
+    const ranked = slots.map(s => [s, whiteShare(img, s.box)]).sort((a, b) => b[1] - a[1]);
+    if (ranked[0] && ranked[0][1] >= 0.25 && ranked[0][1] >= 2 * (ranked[1]?.[1] || 0)) { sel = ranked[0][0]; sel.white = true; }
+  }
   if (!sel) {
     const cols = [];
     for (let x = 0; x < img.width; x++) { let n = 0; for (let y = Math.max(0, Math.floor(y0)); y < Math.min(img.height, y1); y++) if (isWhite(px(img, x, y))) n++; cols.push(n >= 2); }
@@ -103,24 +137,76 @@ function readTabs(img, words) {
   return { sel, inferred: best && best[1] >= 2 ? best[0] : null, read: sel.num, h };
 }
 
+// ---------- phone photos of a screen ----------
+// Words that only appear on the Combat Record screen; where they are tells us where the screen is in a photo.
+const ANCHORS = ['COMBAT', 'RECORD', 'SEASON', 'LIFETIME', 'RANKED', 'MULTIPLAYER', 'ZOMBIES', 'WINS', 'LOSSES', 'ELIMINATIONS', 'DEATHS', 'GAMES', 'PLAYED', 'LOADOUT', 'WEAPONS', 'RECENT', 'MATCHES', 'VICTORIES', 'STREAK', 'RATIO'];
+function crop(img, box) {
+  const b = clampBox(img, box), w = b.x1 - b.x0, h = b.y1 - b.y0, out = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) out.set(img.data.subarray(((b.y0 + y) * img.width + b.x0) * 4, ((b.y0 + y) * img.width + b.x1) * 4), y * w * 4);
+  return { width: w, height: h, data: out };
+}
+// Stretch brightness so the darkest 1% is black and the brightest 0.5% is white (photos come out grey and dim),
+// and remove a colour cast using the brightest pixels, which are white text on screen.
+function levels(img) {
+  const n = img.width * img.height, hist = new Uint32Array(256), step = Math.max(1, Math.floor(n / 200000));
+  let cnt = 0;
+  for (let i = 0; i < n; i += step) { const j = i * 4; hist[Math.max(img.data[j], img.data[j + 1], img.data[j + 2])]++; cnt++; }
+  const at = q => { let a = 0; for (let v = 0; v < 256; v++) { a += hist[v]; if (a >= cnt * q) return v; } return 255; };
+  const lo = at(0.01), hi = at(0.995);
+  if (hi - lo < 40) return img;
+  const sum = [0, 0, 0]; let m = 0;
+  for (let i = 0; i < n; i += step) { const j = i * 4; if (Math.max(img.data[j], img.data[j + 1], img.data[j + 2]) >= hi) { sum[0] += img.data[j]; sum[1] += img.data[j + 1]; sum[2] += img.data[j + 2]; m++; } }
+  const avg = m ? sum.map(v => v / m) : [hi, hi, hi], top = Math.max(...avg);
+  const gain = avg.map(v => (v > 0 ? top / v : 1));
+  const out = new Uint8ClampedArray(img.data.length);
+  for (let j = 0; j < img.data.length; j += 4) {
+    for (let c = 0; c < 3; c++) out[j + c] = (img.data[j + c] * gain[c] - lo) * 255 / (hi - lo);
+    out[j + 3] = 255;
+  }
+  return { width: img.width, height: img.height, data: out };
+}
+
 // ---------- main ----------
 // ocr(image, { psm, whitelist }) → [{ text, conf, x0, y0, x1, y1 }] in that image's pixels.
-export async function analyze(img, ocr) {
+// A phone photo of the screen is read twice: once to find where the screen is, then again cropped to it.
+export async function analyze(img, ocr, photo = false) {
   const res = { ok: false, problems: [], notes: [] };
-  const scale = Math.min(3, Math.max(1, Math.ceil(2400 / img.width)));
+  if (photo) img = levels(img);
+  const scale = Math.min(photo ? 4 : 3, Math.max(1, Math.ceil((photo ? 3200 : 2400) / img.width)));
   const full = prep(img, { x0: 0, y0: 0, x1: img.width, y1: img.height }, 'max', scale);
   const words = (await ocr(full, { psm: 11 })).map(w => ({ ...w, x0: w.x0 / scale, x1: w.x1 / scale, y0: w.y0 / scale, y1: w.y1 / scale })).filter(w => norm(w.text));
   const find = t => words.filter(w => like(w, t));
+  if (!photo) {
+    // If the Combat Record words sit in only part of the picture (a photo of a monitor or TV), read that part again.
+    const hits = words.filter(w => ANCHORS.some(a => like(w, a)));
+    // Size of the screen from the spacing of its top menu (Multiplayer → Zombies) or of the season tabs.
+    const mpW = find('MULTIPLAYER')[0], zmW = find('ZOMBIES')[0];
+    const seasons = find('SEASON').sort((a, b) => a.x0 - b.x0), gaps = seasons.slice(1).map((w, i) => w.x0 - seasons[i].x0).filter(g => g > 0).sort((a, b) => a - b);
+    const u = mpW && zmW && zmW.x0 > mpW.x0 ? zmW.x0 - mpW.x0 : gaps.length ? gaps[Math.floor(gaps.length / 2)] * 1.17 : 0;
+    if (hits.length >= 3 && u > 0) {
+      const left = Math.min(...hits.map(w => w.x0)), topY = Math.min(...hits.map(w => w.y0));
+      const box = clampBox(img, { x0: left - u * 1.5, x1: left + u * 14, y0: topY - u, y1: topY + u * 7.5 });
+      const part = ((box.x1 - box.x0) * (box.y1 - box.y0)) / (img.width * img.height);
+      const fair = find('WINS').length && find('SEASON').length;
+      if (part < 0.7 || !fair) {
+        const again = await analyze(part < 0.7 ? crop(img, box) : img, ocr, true);
+        if (again.ok || part < 0.7) { again.notes.unshift('Read as a photo of the screen.'); again.photo = part < 0.7; return again; }
+      }
+    }
+  }
 
   if (!find('COMBAT').length && !find('RECORD').length) res.problems.push('This doesn’t look like the Combat Record screen.');
   // Ranked Play: the top menu tab is white when it's selected.
-  const top = find('RANKED').filter(w => w.y0 < img.height * 0.15);
-  const mp = find('MULTIPLAYER').filter(w => w.y0 < img.height * 0.15);
+  // The top menu sits above the season tabs (in a photo it isn't necessarily near the top of the picture).
+  const tabY = Math.min(...find('SEASON').map(w => w.y0), img.height * 0.15 + 1);
+  const top = find('RANKED').filter(w => w.y1 <= tabY + 2 || w.y0 < img.height * 0.15);
+  const mp = find('MULTIPLAYER').filter(w => w.y1 <= tabY + 2 || w.y0 < img.height * 0.15);
   if (top.length) res.ranked = whiteShare(img, top[0]) > 0.5;
   else res.ranked = !mp.some(w => whiteShare(img, w) > 0.5) && find('RANKED').length > 0;
   if (!res.ranked) res.problems.push('Ranked Play isn’t selected. Switch the top menu to Ranked Play.');
 
-  const tab = readTabs(img, words);
+  const tab = readTabs(img, words, photo);
+  if (tab.lifetime) res.lifetime = true;
   if (tab.lifetime) res.problems.push('Lifetime is selected. Pick the season tab instead.');
   else if (tab.error) res.problems.push('Couldn’t find the season tabs. Include the whole top of the screen.');
   else {
@@ -139,36 +225,86 @@ export async function analyze(img, ocr) {
   const dl = deaths.sort((a, b) => b.y0 - a.y0)[0];
   const elimL = dl && words.filter(w => (like(w, 'ELIMINATIONS') || like(w, 'KILLS')) && Math.abs(CY(w) - CY(dl)) < H(dl) && w.x1 <= dl.x0).sort((a, b) => b.x1 - a.x1)[0];
   const wl = wins[0], ll = losses.sort((a, b) => b.y0 - a.y0)[0];
-  res.wins = wl ? valueBelow(words, wl) : null;
-  res.losses = ll ? valueBelow(words, ll) : null;
-  res.elims = elimL ? valueBelow(words, elimL) : null;
-  res.deaths = dl ? valueBelow(words, dl) : null;
+  // Each count: the full-screen reading first, then closer readings of just the area under its label.
+  // The ratio check below picks the reading that agrees with what the game shows.
+  const reads = async (label, deep) => {
+    if (!label) return [];
+    const out = [], add = n => { if (n != null && !out.includes(n)) out.push(n); };
+    add(valueBelow(words, label));
+    if (!deep && out.length) return out;
+    const h = H(label), box = { x0: label.x0 - h * 1.5, x1: label.x1 + h * 4, y0: label.y1 + h * 0.2, y1: label.y1 + h * 4.5 };
+    for (const k of [2, 3, 1]) for (const mode of ['max', 'white']) {
+      if (out.length >= 3) break;
+      add(digits((await ocr(prep(img, box, mode, k), { psm: 7, whitelist: '0123456789' })).map(w => w.text).join('')));
+    }
+    return out;
+  };
+  let winsR = await reads(wl), lossR = await reads(ll), elimR = await reads(elimL), deathR = await reads(dl);
+  [res.wins, res.losses, res.elims, res.deaths] = [winsR[0] ?? null, lossR[0] ?? null, elimR[0] ?? null, deathR[0] ?? null];
   for (const [k, n] of [['wins', 'wins'], ['losses', 'losses'], ['elims', 'eliminations'], ['deaths', 'deaths']]) if (res[k] == null) res.problems.push(`Couldn’t read your ${n}. Use a clear, full-screen screenshot.`);
 
-  // Ratios sit inside the two circles above the counts; read only their white text.
-  const ratio = async (label, from, to) => {
-    if (!label || !wl) return null;
-    const h = H(label), c = CX(label);
-    const crop = prep(img, { x0: c - h * 7, x1: c + h * 7, y0: label.y1 + h * 0.5, y1: wl.y0 - h * 0.5 }, 'white', 2);
-    const t = (await ocr(crop, { psm: 6, whitelist: '0123456789.' })).map(w => w.text).join(' ');
-    const m = t.match(/\d{1,2}\.\d{2}/); return m ? Number(m[0]) : null;
+  // Ratios sit inside the two circles above the counts; read only their white text. If the ratio label
+  // wasn't read, the circle is found from the two count labels under it (it sits centred above them).
+  // Returns every distinct reading (several crops, scales and modes), best first; the counts decide which one is right.
+  const ratio = async (label, left, right, deep) => {
+    if (!wl) return [];
+    const boxes = [], seen = [];
+    if (label) { const h = H(label), c = CX(label); boxes.push({ x0: c - h * 7, x1: c + h * 7, y0: label.y1 + h * 0.5, y1: wl.y0 - h * 0.5 }); }
+    if (left && right && right.x1 > left.x0) { const w = right.x1 - left.x0, pad = w * 0.15; boxes.push({ x0: left.x0 + pad, x1: right.x1 - pad, y0: wl.y0 - w * 0.75, y1: wl.y0 - w * 0.25 }); }
+    for (const box of boxes) for (const k of [2, 1, 3]) for (const psm of [6, 7]) {
+      const t = (await ocr(prep(img, box, 'white', k), { psm, whitelist: '0123456789.' })).map(w => w.text).join(' ');
+      const m = t.match(/\d{1,2}\.\d{2}/); if (m && !seen.includes(Number(m[0]))) seen.push(Number(m[0]));
+      if (!deep && seen.length) return seen;
+    }
+    return seen;
   };
   const above = w => wl && w.y1 < wl.y0 && wl.y0 - w.y1 < H(wl) * 25;
   const wlLabel = words.filter(w => like(w, 'W/L', 0) && above(w) && CX(w) > wl.x0 - H(wl) * 4 && CX(w) < (ll ? ll.x1 : wl.x1 + H(wl) * 20)).sort((a, b) => b.y0 - a.y0)[0];
   const kdLabel = elimL && words.filter(w => (like(w, 'ELIM/D', 1) || like(w, 'K/D', 0)) && above(w) && CX(w) > elimL.x0 - H(wl) * 4 && CX(w) < (dl ? dl.x1 : elimL.x1) + H(wl) * 4).sort((a, b) => b.y0 - a.y0)[0];
-  res.wl = await ratio(wlLabel); res.kd = await ratio(kdLabel);
+  let wlReads = await ratio(wlLabel, wl, ll), kdReads = await ratio(kdLabel, elimL, dl);
 
   // The game shows ratios to 2 places (rounded or cut); both counts must agree with what's shown.
   const agrees = (a, b, shown) => { const r = a / b; return [Math.round(r * 100) / 100, Math.floor(r * 100) / 100].some(v => Math.abs(v - shown) < 0.005); };
-  if (res.wins != null && res.losses > 0 && res.wl != null) { res.wlOk = agrees(res.wins, res.losses, res.wl); if (!res.wlOk) res.problems.push(`Wins ${res.wins} ÷ losses ${res.losses} doesn’t match the W/L ${res.wl.toFixed(2)} shown.`); }
-  else res.notes.push('W/L ratio not checked (couldn’t read it).');
-  if (res.elims != null && res.deaths > 0 && res.kd != null) { res.kdOk = agrees(res.elims, res.deaths, res.kd); if (!res.kdOk) res.problems.push(`Eliminations ${res.elims} ÷ deaths ${res.deaths} doesn’t match the K/D ${res.kd.toFixed(2)} shown.`); }
-  else res.notes.push('K/D ratio not checked (couldn’t read it).');
+  // The game font's thin "1" is often dropped by OCR (112 read as 12). When the counts don't match the ratio,
+  // try putting back one missing 1 in either count; use the fix only if exactly one version matches.
+  const ones = n => { const t = String(n), out = new Set([n]); for (let i = 0; i <= t.length; i++) out.add(Number(t.slice(0, i) + '1' + t.slice(i))); return [...out]; };
+  const repair = (a, b, shown) => {
+    if (a == null || b == null || shown == null) return null;
+    if (b > 0 && agrees(a, b, shown)) return [a, b];
+    const hits = [];
+    for (const x of ones(a)) for (const y of ones(b)) if (y > 0 && agrees(x, y, shown) && !hits.some(h => h[0] === x && h[1] === y)) hits.push([x, y]);
+    return hits.length === 1 ? hits[0] : null;
+  };
+  // Use the first ratio reading that the counts (as read, or with one dropped 1 put back) agree with.
+  const settle = (as, bs, ratios, what) => {
+    for (const shown of ratios) for (const a of as) for (const b of bs) { const fix = repair(a, b, shown); if (fix) {
+      if (fix[0] !== as[0] || fix[1] !== bs[0]) res.notes.push(`Read ${as[0]} and ${bs[0]}; corrected to ${fix[0]} and ${fix[1]} to match the ${what} shown.`);
+      return { shown, fix };
+    } }
+    return { shown: ratios[0] ?? null, fix: null };
+  };
+  // Quick pass first; only if the counts and ratio don't agree, read everything again more carefully.
+  let w1 = settle(winsR, lossR, wlReads, 'W/L');
+  if (!w1.fix && wl) { winsR = await reads(wl, true); lossR = await reads(ll, true); wlReads = await ratio(wlLabel, wl, ll, true); w1 = settle(winsR, lossR, wlReads, 'W/L'); }
+  res.wl = w1.shown; [res.wins, res.losses] = w1.fix || [winsR[0] ?? null, lossR[0] ?? null];
+  let k1 = settle(elimR, deathR, kdReads, 'K/D');
+  if (!k1.fix && elimL) { elimR = await reads(elimL, true); deathR = await reads(dl, true); kdReads = await ratio(kdLabel, elimL, dl, true); k1 = settle(elimR, deathR, kdReads, 'K/D'); }
+  res.kd = k1.shown; [res.elims, res.deaths] = k1.fix || [elimR[0] ?? null, deathR[0] ?? null];
+  // Every count must be double-checked against the ratio printed on screen; a number that can't be checked isn't trusted.
+  if (res.wins != null && res.losses != null) {
+    if (res.wl == null) res.problems.push('Couldn’t read the W/L ratio to double-check your wins and losses. Use a clear, full-screen screenshot.');
+    else if (!(res.wlOk = res.losses > 0 && agrees(res.wins, res.losses, res.wl))) res.problems.push(`Wins ${res.wins} ÷ losses ${res.losses} doesn’t match the W/L ${res.wl.toFixed(2)} shown.`);
+  }
+  if (res.elims != null && res.deaths != null) {
+    if (res.kd == null) res.problems.push('Couldn’t read the K/D ratio to double-check your eliminations and deaths. Use a clear, full-screen screenshot.');
+    else if (!(res.kdOk = res.deaths > 0 && agrees(res.elims, res.deaths, res.kd))) res.problems.push(`Eliminations ${res.elims} ÷ deaths ${res.deaths} doesn’t match the K/D ${res.kd.toFixed(2)} shown.`);
+  }
   const games = find('GAMES').map(g => valueBelow(words, g)).find(v => v != null);
   if (games != null && res.wins != null && res.losses != null && res.wins + res.losses > games) res.problems.push(`Wins + losses (${res.wins + res.losses}) is more than games played (${games}).`);
   res.games = games ?? null;
   res.ok = !res.problems.length;
-  if (!res.ok && img.width < 1500) res.problems.push('The screenshot is small. Upload the original full-size screenshot, not a resized copy.');
+  if (photo) res.photo = true;
+  if (!res.ok && !photo && img.width < 1500) res.problems.push('The screenshot is small. Upload the original full-size screenshot, not a resized copy.');
   return res;
 }
 
@@ -211,7 +347,7 @@ export async function scanVideo(file, want, onProgress) {
     const n = Math.max(1, Math.min(40, Math.floor(dur / 1.5)));
     const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
     const ctx = c.getContext('2d', { willReadFrequently: true });
-    let last = null, lastFrame = null;
+    let last = null, lastFrame = null, filmed = false;
     for (let i = 0; i < n; i++) {
       onProgress?.(i + 1, n);
       const t = n === 1 ? 0 : (dur - 0.1) * i / (n - 1);
@@ -223,11 +359,12 @@ export async function scanVideo(file, want, onProgress) {
       lastFrame = img;
       const r = await analyze(img, browserOcr);
       if (r.ok && r.season === want) return r;
+      if (r.photo) filmed = true;
       if (r.season != null) last = r.season === want ? r : (last || r);
     }
     const r = last || { ok: false, problems: [] };
     if (r.season != null && r.season !== want) r.problems = [`The video shows Season ${String(r.season).padStart(2, '0')}, not Season ${String(want).padStart(2, '0')}.`, ...(r.problems || [])];
-    return { ...r, ok: false };
+    return { ...r, ok: false, photo: filmed || !!r.photo };
   } finally { URL.revokeObjectURL(url); }
 }
 function sameFrame(a, b) {

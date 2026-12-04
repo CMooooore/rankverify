@@ -1,6 +1,6 @@
 // Pinned to an exact version so a changed copy on the CDN can't slip in. Update deliberately.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanOfFile, seasonNumber } from './rankverify.js';
+import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanOfFile, seasonNumber, photoFor, photoManual } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -421,7 +421,8 @@ function viewEditor(check, seasons, mode) {
   const mustScan = r => needsScan(settings, r.title_id, r.label);
   const scanned = r => r.id ? scanFor(r, m.files) : null;
   // Players can't type W/L and K/D for scan seasons: they come only from a read screenshot.
-  const locked = r => !staff && mustScan(r);
+  // A phone photo the site couldn't read unlocks typing (staff check it by hand); a read screenshot always wins.
+  const locked = r => !staff && mustScan(r) && (!!scanned(r) || !photoFor(r, m.files));
   const applyScan = r => {
     const x = locked(r) && scanned(r);
     const want = x ? [x.wins, x.losses, scanKd(x)] : [null, null, null];
@@ -447,8 +448,8 @@ function viewEditor(check, seasons, mode) {
   const scanRows = () => m.rows.filter(r => !blank(r)).map(r => ({ ...r, title_id: r.title_id || checkTitle }));
   const scanItems = () => {
     if (!(settings.scanSeasons || []).length) return [];
-    const gaps = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras);
-    return gaps.map(t => ({ ok: false, text: t })).concat(gaps.length ? [] : [{ ok: true, text: `Combat Record read for ${settings.scanSeasons.join(' and ')}` }]);
+    const gaps = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras), manual = photoManual(scanRows(), m.files, settings, checkTitle);
+    return [...gaps, ...manual].map(t => ({ ok: false, text: t })).concat(gaps.length || manual.length ? [] : [{ ok: true, text: `Combat Record read for ${settings.scanSeasons.join(' and ')}` }]);
   };
   const drawChecklist = () => {
     const items = [...checklist(m.requested_group), ...scanItems()], bad = items.filter(i => !i.ok);
@@ -483,7 +484,7 @@ function viewEditor(check, seasons, mode) {
     const mine = m.files.filter(n => seasonOfFile(n) === r.id);
     const x = mustScan(r) ? scanned(r) : null;
     const status = mustScan(r)
-      ? el('span', { class: x ? 'good' : 'warn' }, x ? `🔒 Read from your screenshot: ${scanLine(x)}` : `Needs a Combat Record screenshot or video with Season ${two(seasonNumber(r.label) ?? '?')} selected (Ranked Play)`)
+      ? el('span', { class: x ? 'good' : 'warn' }, x ? `🔒 Read from your screenshot: ${scanLine(x)}` : photoFor(r, m.files) ? (staff ? '📷 Phone photo/video, not read by the site. Check W/L and K/D against it by hand.' : '📷 Photo attached but the site couldn’t read it: type your W/L and K/D. Staff will check them by hand. A real screenshot is faster.') : `Needs a Combat Record screenshot or video with Season ${two(seasonNumber(r.label) ?? '?')} selected (Ranked Play)`)
       : el('span', { class: proven(r) ? 'muted' : 'warn' }, mine.length ? `${mine.length} screenshot${mine.length === 1 ? '' : 's'} attached` : 'No screenshot yet');
     if (!r.id) return el('span', {}, status, el('span', { class: 'muted' }, ' · save the draft to attach a screenshot'));
     const input = el('input', { type: 'file', accept: 'image/*,video/*', multiple: true, class: 'vh', id: 'sp-' + r.id });
@@ -501,7 +502,8 @@ function viewEditor(check, seasons, mode) {
           try { x = await (await import('./scan.js')).scanVideo(f, want, (i, n) => { status.textContent = `Reading video… frame ${i} of ${n}`; }); }
           catch { x = null; }
           if (x?.ok) tag = scanTag(x) + '--';
-          else { const why = `couldn’t find a clear Combat Record frame with Season ${two(want)} selected. ${x?.problems?.[0] || ''}`; if (!staff) { toast(`${f.name}: not accepted, ${why}`, true); continue; } toast(`${f.name}: ${why} Uploaded without a reading.`, true); }
+          else if (x && x.season != null && x.season !== want) { if (!staff) { toast(`${f.name}: not accepted. The video shows Season ${two(x.season)}, not Season ${two(want)}.`, true); continue; } toast(`${f.name}: shows Season ${two(x.season)}. Uploaded without a reading.`, true); }
+          else { tag = 'photo--'; toast(`${f.name}: the site couldn’t read this video, so it’s attached for staff to check by hand. Type your W/L and K/D.`, true); }
         } else if (mustScan(r) && /^image\//.test(f.type)) {
           status.textContent = 'Reading screenshot… (first time can take a few seconds)';
           const want = seasonNumber(r.label);
@@ -512,7 +514,11 @@ function viewEditor(check, seasons, mode) {
           const why = !x ? 'The screenshot reader didn’t load. Check your connection and try again.'
             : wrong ? `This screenshot shows Season ${two(x.season)}. Open the Season ${two(want)} tab and take it again.`
             : x.problems.join(' ');
-          if (!x || wrong || !x.ok) {
+          if (x && !wrong && !x.lifetime && !x.ok && x.photo) {
+            // A phone photo of the screen the site couldn't read: keep it for staff to check by hand.
+            tag = 'photo--';
+            toast(`${f.name}: looks like a photo of the screen and the site couldn’t read all of it, so it’s attached for staff to check by hand. Type your W/L and K/D. (A real screenshot is faster.)`, true);
+          } else if (!x || wrong || !x.ok) {
             if (!staff) { toast(`${f.name}: not accepted. ${why}`, true); continue; }
             toast(`${f.name}: couldn’t confirm it (${why}) Uploaded without a reading.`, true);
           } else tag = scanTag(x) + '--';
@@ -682,7 +688,7 @@ function viewEditor(check, seasons, mode) {
       const scanMiss = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras);
       if (scanMiss.length) throw new Error(scanMiss[0]);
       if (!agree.checked) throw new Error('Tick the box to agree to the declaration before sending.');
-      const warned = checklist(m.requested_group).filter(i => !i.ok);
+      const warned = [...checklist(m.requested_group).filter(i => !i.ok), ...photoManual(scanRows(), m.files, settings, checkTitle).map(text => ({ text }))];
       if (warned.length && !confirm(`Your checklist still shows ${warned.length} problem${warned.length === 1 ? '' : 's'}:\n\n${warned.map(w => '• ' + w.text).join('\n')}\n\nStaff will see that you were warned. Send anyway?`)) return;
       if (!confirm('Send to staff? You can’t edit it after this unless staff send it back.')) return;
       const id = await save(); await api('player_send', { check_id: id, agree: true }); toast('Sent to staff.'); reopenAt(id);
@@ -787,7 +793,7 @@ function filesBlock(c, editable, hooks = {}) {
         el('a', { href: url || '#', target: '_blank', rel: 'noopener' }, img && url ? el('img', { src: url, alt: shown, loading: 'lazy' }) : el('div', { class: 'ph' }, /\.(mp4|mov|webm)$/i.test(f.name) ? '▶ Video' : 'File')),
         el('div', { class: 'meta' }, el('span', { title: shown }, shown),
           tagName ? el('span', { class: 'small muted' }, 'Proof for ' + tagName) : null,
-          read ? el('span', { class: 'small good' }, 'Read by RankVerify: ' + scanLine(read)) : null,
+          read ? el('span', { class: 'small good' }, 'Read by RankVerify: ' + scanLine(read)) : /--photo--/.test(f.name) ? el('span', { class: 'small warn' }, 'Photo/video, not read: check by hand') : null,
           editable && !tag && tagList.length ? el('select', { 'aria-label': 'Use as proof for a season', style: 'width:auto', onchange: async e => {
             const sid = e.target.value; if (!sid) return;
             try {
@@ -835,6 +841,7 @@ function shotCell(s, files) {
   const mine = files.filter(n => seasonOfFile(n) === s.id);
   const x = scanFor(s, files);
   if (x) return el('span', { class: 'good' }, 'Read ✓');
+  if (photoFor(s, files)) return el('span', { class: 'warn' }, 'Photo, not read');
   return mine.length ? el('span', {}, `${mine.length} attached`) : el('span', { class: 'warn' }, 'None');
 }
 const evidenceNames = async c => (must(await sb.storage.from('evidence').list(`${c.league_id}/${c.id}`, { limit: 1000 })) || []).filter(f => f.id).map(f => f.name);

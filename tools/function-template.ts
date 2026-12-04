@@ -256,7 +256,7 @@ async function playerSend(user: any, body: any) {
   const { sent: _old, ...extras } = c.extras ?? {};
   const list = playerChecklist({ title: c.title_id, ranks: ttl?.ranks, settings: lg?.settings ?? {}, extras,
     seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: true, proof: hasProof(r, files) })) }, c.requested_group);
-  const warnings = [...list.filter((i: any) => !i.ok).map((i: any) => String(i.text))].map((t: string) => t.slice(0, 200)).slice(0, 10);
+  const warnings = [...list.filter((i: any) => !i.ok).map((i: any) => String(i.text)), ...photoManual(rows ?? [], files, lg?.settings ?? {}, c.title_id)].map((t: string) => t.slice(0, 200)).slice(0, 10);
   const sent = { agreed: true, agreed_at: new Date().toISOString(), agreed_by: who.name, activision_id: c.player_tag, policy: DECLARATION.version, warnings };
   const { error: xerr } = await db.from('checks').update({ extras: { ...extras, sent } }).eq('id', c.id).eq('status', 'player_draft');
   if (xerr) throw xerr;
