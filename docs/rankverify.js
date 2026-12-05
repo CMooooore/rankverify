@@ -16,7 +16,7 @@ export const RANKS = ['Unknown', ...['Bronze', 'Silver', 'Gold', 'Platinum', 'Di
 export const DEFAULT_SETTINGS = {
   names: { A: 'Group A', B: 'Group B', C: 'Group C' },
   capB: 'Crimson III', capC: 'Diamond III', minB: 100, minC: 150, minS: 2, minCombinedB: 0, minCombinedC: 0, threshold: 65, kdReview: 0,
-  reviewOnly: [], countTitles: [], countSeasons: [], scanSeasons: [], rules: { A: {}, B: {}, C: {} }, declarations: [], announcement: '',
+  reviewOnly: [], countTitles: [], countSeasons: [], scanSeasons: [], vodRequired: false, rules: { A: {}, B: {}, C: {} }, declarations: [], announcement: '',
 };
 export const DETAIL_KEYS = ['noHistory', 'cmgUrl', 'cmgLifetime', 'cmgTitle', 'faceitUrl', 'proTitle', 'proLifetime', 'otherAccounts', 'decl'];
 
@@ -49,14 +49,20 @@ const isCount = x => Number.isInteger(x) && x >= 0;
 const num = v => (v === '' || v == null) ? NaN : Number(v);
 const money = n => '$' + Number(n).toLocaleString('en-US');
 
+// VOD rank checks: a public or unlisted video on Twitch, YouTube or Medal.
+export const VOD_HOSTS = 'Twitch, YouTube or Medal';
+export const isVodUrl = u => /^https:\/\/([a-z0-9-]+\.)*(twitch\.tv|youtube\.com|youtu\.be|medal\.tv)\/\S+$/i.test(String(u ?? '').trim());
+
 // What a season still needs before it can count: a name, a peak rank, W/L and proof.
 // ranks: pass the title's rank list to also check the rank belongs to that title.
-export function seasonGaps(x, ranks) {
+// settings: pass the league's settings so a required VOD link is checked too (x.vodUrl).
+export function seasonGaps(x, ranks, settings) {
   const gaps = [];
   if (!String(x.label ?? '').trim()) gaps.push('season name');
   if (!x.rank || x.rank === 'Unknown' || (ranks && !ranks.includes(x.rank))) gaps.push('peak rank');
   if (!isCount(x.w) || !isCount(x.l)) gaps.push('W/L');
   if (!x.proof) gaps.push('a screenshot');
+  if (settings && withDefaults(settings).vodRequired && !isVodUrl(x.vodUrl)) gaps.push(`a VOD link (${VOD_HOSTS})`);
   return gaps;
 }
 
@@ -100,6 +106,11 @@ export function scanGaps(rows, files, settings, checkTitle, extras) {
 }
 
 export const SEND_BACK = [
+  { key: 'vod-missing', season: true, text: 'Add a VOD link for this season (Twitch, YouTube or Medal) showing your rank and record.' },
+  { key: 'vod-private', season: true, text: 'Your VOD link is private, deleted or won’t play. Make it public or unlisted.' },
+  { key: 'vod-cut', season: true, text: 'Your VOD is cut or edited. Record it in one continuous take.' },
+  { key: 'vod-no-id', season: true, text: 'Your VOD doesn’t show your Activision ID on your profile. Start the video on your profile.' },
+  { key: 'vod-wrong-season', season: true, text: 'Your VOD doesn’t show this season’s rank and Combat Record. Open this season in the video.' },
   { key: 'proof-missing', season: true, text: 'Add a screenshot for this season showing your rank and record.' },
   { key: 'proof-no-id', season: true, text: 'Your proof doesn’t show your Activision ID. Use one where your ID is visible.' },
   { key: 'proof-wrong-season', season: true, text: 'Your proof is from a different season. Attach proof for this season.' },
@@ -159,11 +170,11 @@ export function playerChecklist(input, g) {
   const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || `Season row ${x._n}`);
   if (!all.length) add(e.noHistory, e.noHistory ? 'No ranked history: staff will apply the placement policy' : 'Add your ranked seasons, or tick “I have no ranked history to show”');
   for (const x of all) {
-    const gaps = seasonGaps(x, x.policy === 'Count' ? ranks : null);
-    add(!gaps.length, gaps.length ? `${label(x)}: add ${gaps.join(', ')}` : `${label(x)}: name, peak rank, W/L and proof added`);
+    const gaps = seasonGaps(x, x.policy === 'Count' ? ranks : null, s);
+    add(!gaps.length, gaps.length ? `${label(x)}: add ${gaps.join(', ')}` : `${label(x)}: name, peak rank, W/L and proof added${s.vodRequired ? ', including the VOD' : ''}`);
   }
   if (g !== 'A' && all.length) {
-    const count = all.filter(x => x.policy === 'Count' && !seasonGaps(x, ranks).length);
+    const count = all.filter(x => x.policy === 'Count' && !seasonGaps(x, ranks, s).length);
     const cap = s['cap' + g], capIdx = ranks.indexOf(cap);
     if (capIdx > 0) {
       const over = all.filter(x => x.policy === 'Count' && ranks.indexOf(x.rank) > capIdx);
@@ -212,7 +223,7 @@ export function assess(input, g) {
   const all = (input.seasons || []).map((x, i) => ({ ...x, _n: i + 1, title: x.title || title, policy: seasonPolicy(x, s, title) }));
   const label = x => (x.title !== title ? x.title.toUpperCase() + ' ' : '') + (x.label || `Season row ${x._n} (no name)`);
   const count = all.filter(x => x.policy === 'Count');
-  const valid = x => !!x.verified && !seasonGaps(x, x.policy === 'Count' ? ranks : null).length;
+  const valid = x => !!x.verified && !seasonGaps(x, x.policy === 'Count' ? ranks : null, s).length;
   const known = count.filter(x => x.label && x.verified && ranks.indexOf(x.rank) > 0);
   const capIdx = capped ? ranks.indexOf(s['cap' + g]) : ranks.length;
   const capOK = !capped || capIdx > 0;
@@ -231,7 +242,7 @@ export function assess(input, g) {
   if (needsRanked && !count.length) flags.push(all.length ? 'None of the listed seasons count under this league’s policy; add the counted seasons.' : 'No ranked seasons listed.');
   for (const x of all) {
     if (x.policy === 'History only') continue;
-    const miss = seasonGaps(x, x.policy === 'Count' ? ranks : null);
+    const miss = seasonGaps(x, x.policy === 'Count' ? ranks : null, s);
     if (!x.verified) miss.push('staff verification');
     if (miss.length) flags.push(`${label(x)}: missing ${miss.join(', ')}.`);
   }
@@ -317,6 +328,7 @@ export function requirements(settings, g) {
     const per = num(s['min' + g]);
     if (num(s.minS) >= 1) out.push(per > 1 ? `At least ${s.minS} seasons with ${per}+ ranked games each` : `Proof of peak rank for ${s.countSeasons?.length ? 'each of ' + where : `at least ${s.minS} season${s.minS > 1 ? 's' : ''}`}`);
   }
+  if (s.vodRequired) out.push(`A VOD rank check for every season: one continuous video on ${VOD_HOSTS}, starting on your profile with your Activision ID, then each season’s rank and Combat Record`);
   if (r.cmgRequired) out.push('CMG account required');
   if (r.faceitRequired) out.push('FACEIT account required');
   const lim = (max, zero, some) => { if (max !== '' && max != null && Number.isFinite(Number(max))) out.push(Number(max) === 0 ? zero : some(Number(max))); };

@@ -1,6 +1,6 @@
 // Pinned to an exact version so a changed copy on the CDN can't slip in. Update deliberately.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm';
-import { RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanOfFile, seasonNumber, photoFor, photoManual } from './rankverify.js';
+import { isVodUrl, VOD_HOSTS, RANKS, DEFAULT_SETTINGS, assess, assessAll, totals, seasonPolicy, divName, withDefaults, requirements, seasonGaps, playerChecklist, DECLARATION, SEND_BACK, sendBackMessage, needsScan, scanFor, scanKd, scanTag, scanGaps, scanOfFile, seasonNumber, photoFor, photoManual } from './rankverify.js';
 
 const cfg = window.RV_CONFIG || {};
 const configured = !!cfg.supabaseUrl && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey);
@@ -440,7 +440,8 @@ function viewEditor(check, seasons, mode) {
   const preview = el('div');
   const seasonBox = el('div'), linksBox = el('div');
   const dupNote = el('p', { class: 'small' });
-  const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd, verified: r.verified, proof: proven(r) });
+  const toInput = r => ({ title: r.title_id, label: r.label.trim(), rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd, verified: r.verified, proof: proven(r), vodUrl: r.evidence_url });
+  const vodMissing = r => settings.vodRequired && !isVodUrl(r.evidence_url);
   // Player checklist: public rules only, applied live to what the player has typed.
   const checklistBox = el('div');
   const checklist = g => playerChecklist({ player: m.player_tag, title: checkTitle, ranks: ranksOf(checkTitle), settings, extras: m.extras,
@@ -454,11 +455,11 @@ function viewEditor(check, seasons, mode) {
   const drawChecklist = () => {
     const items = [...checklist(m.requested_group), ...scanItems()], bad = items.filter(i => !i.ok);
     const fits = bad.length ? ['C', 'B', 'A'].filter(g => g !== m.requested_group && checklist(g).every(i => i.ok)).map(g => dn(g, settings)) : [];
-    checklistBox.replaceChildren(
+    checklistBox.replaceChildren(...[
       el('p', { class: bad.length ? 'warn' : 'good' }, bad.length ? `${bad.length} item${bad.length === 1 ? '' : 's'} to check for ${dn(m.requested_group, settings)}` : `Looks good for ${dn(m.requested_group, settings)} so far`),
       el('ul', { class: 'flags' }, items.map(i => el('li', { class: i.ok ? '' : 'warn' }, (i.ok ? '✓ ' : '✗ ') + i.text))),
       fits.length ? el('p', { class: 'small' }, `Based on what you entered, you may fit: ${fits.join(', ')}.`) : null,
-      el('p', { class: 'small muted' }, 'This is a guide, not a decision. Staff check everything against your proof. If you send with ✗ items, staff will see that you were warned.'));
+      el('p', { class: 'small muted' }, 'This is a guide, not a decision. Staff check everything against your proof. If you send with ✗ items, staff will see that you were warned.')].filter(Boolean));
   };
   const origExtras = JSON.stringify(check?.extras || {});
   const reqTitle = el('h3', {}), reqBox = el('ul', { class: 'flags' }), stampExtras = el('span', { class: 'small muted' });
@@ -561,13 +562,24 @@ function viewEditor(check, seasons, mode) {
         el('div', { class: 'wide' }, el('small', { class: 'muted', style: 'display:block' }, mustScan(r) ? 'Combat Record screenshot (required, read by the site)' : 'Screenshot (required)'), seasonProof(r)),
         staff ? el('label', { class: 'vcell' }, el('input', { type: 'checkbox', checked: r.verified, onchange: e => {
           if (e.target.checked && !proven(r)) { e.target.checked = false; toast(`Attach a screenshot to ${r.label.trim() || 'this season'} before ticking Verified.`, true); return; }
+          if (e.target.checked && vodMissing(r)) { e.target.checked = false; toast(`${r.label.trim() || 'This season'} needs a VOD link (${VOD_HOSTS}) before you can tick Verified. Watch it first.`, true); return; }
           on('verified')(e);
         } }), 'Verified') : el('span'),
         el('div', { class: 'stamp' }, r._badge, ' ', note));
     }));
     const named = m.rows.filter(r => !blank(r) || r.label.trim());
-    linksBox.replaceChildren(...(named.length ? named.map((r, i) => el('label', { style: 'margin-top:8px' }, r.label.trim() ? seasonName(r, checkTitle) : `Season row ${i + 1}`,
-      el('input', { type: 'url', value: r.evidence_url, placeholder: 'https://', maxlength: 500, oninput: e => { r.evidence_url = e.target.value.trim(); dirty(); } }))) : [el('p', { class: 'muted small' }, 'Add a season first.')]));
+    linksBox.replaceChildren(...(named.length ? named.map((r, i) => {
+      const hint = el('small', { class: 'muted', style: 'display:block' });
+      const setHint = () => {
+        const ok = isVodUrl(r.evidence_url);
+        hint.textContent = !settings.vodRequired ? '' : ok ? 'VOD link added' : r.evidence_url ? `Not a ${VOD_HOSTS} video link` : 'VOD link required';
+        hint.className = settings.vodRequired && !ok ? 'warn small' : 'muted small';
+      };
+      setHint();
+      return el('label', { style: 'margin-top:8px' }, r.label.trim() ? seasonName(r, checkTitle) : `Season row ${i + 1}`,
+        el('input', { type: 'url', value: r.evidence_url, placeholder: settings.vodRequired ? 'https://www.twitch.tv/videos/…  or  https://youtu.be/…' : 'https://', maxlength: 500,
+          oninput: e => { r.evidence_url = e.target.value.trim(); dirty(); setHint(); refresh(); } }), hint);
+    }) : [el('p', { class: 'muted small' }, 'Add a season first.')]));
     refresh();
   };
 
@@ -585,6 +597,7 @@ function viewEditor(check, seasons, mode) {
     const unnamed = m.rows.findIndex(r => !r.label.trim());
     if (unnamed >= 0) throw new Error(`Season row ${unnamed + 1} needs a name, e.g. S2.`);
     if (staff) for (const r of m.rows) if (r.verified && !proven(r)) throw new Error(`${r.label.trim()} is ticked Verified but has no screenshot.`);
+    if (staff) for (const r of m.rows) if (r.verified && vodMissing(r)) throw new Error(`${r.label.trim()} is ticked Verified but has no VOD link.`);
     for (const r of m.rows) {
       if (r.evidence_url && !/^https:\/\/\S+$/i.test(r.evidence_url)) throw new Error(`Proof link for ${r.label || 'a season'} must start with https://`);
       for (const k of ['wins', 'losses']) if (r[k] != null && !(Number.isInteger(r[k]) && r[k] >= 0)) throw new Error(`${k} for ${r.label || 'a season'} must be a whole number.`);
@@ -682,7 +695,7 @@ function viewEditor(check, seasons, mode) {
       const rows = m.rows.filter(r => !blank(r));
       if (!rows.length && !m.extras.noHistory) throw new Error('Add at least one season, or tick “I have no ranked history to show”.');
       for (const [i, r] of rows.entries()) {
-        const gaps = seasonGaps(toInput(r), null);
+        const gaps = seasonGaps(toInput(r), null, settings);
         if (gaps.length) throw new Error(`${r.label.trim() || 'Season row ' + (i + 1)}: add ${gaps.join(', ')}.${!r.id && gaps.includes('a screenshot') ? ' Save the draft first to attach a screenshot.' : ''}`);
       }
       const scanMiss = scanGaps(scanRows(), m.files, settings, checkTitle, m.extras);
@@ -745,7 +758,9 @@ function viewEditor(check, seasons, mode) {
       el('li', {}, 'Enter your highest rank reached that season (peak), not where you ended.'),
       el('li', {}, 'Every season needs a name (e.g. S2), your peak rank, wins and losses, and a screenshot before you can send.'),
       el('li', {}, 'Save the draft, then use Attach screenshot on each season. Use the original, full-screen screenshot. For Combat Record seasons the site reads it and fills in your W/L and K/D.'),
-      el('li', {}, 'Optional: add a Twitch / YouTube / Discord link under Extra proof links. Staff use it to double-check anything that looks off.'),
+      settings.vodRequired
+        ? el('li', {}, el('b', {}, 'VOD rank check required: '), `for every season, add a link to one continuous video (${VOD_HOSTS}, public or unlisted). Start on your profile with your Activision ID showing, then open each season’s rank and Combat Record. No cuts or edits.`)
+        : el('li', {}, 'Optional: add a Twitch / YouTube / Discord link under Extra proof links. Staff use it to double-check anything that looks off.'),
       el('li', {}, 'No ranked history? Tick “I have no ranked history to show” under Player details and send with no seasons.'),
       el('li', {}, 'Staff check everything against the proof. Missing or unclear proof slows your placement.')));
 
@@ -767,9 +782,15 @@ function viewEditor(check, seasons, mode) {
           el('div', { class: 'actions' }, el('button', { class: 'ghost', onclick: () => { m.rows.push(blankRow(checkTitle)); dirty(); drawSeasons(); } }, 'Add season'))),
         card('Screenshots & video',
           m.id ? (filesBox = filesBlock({ id: m.id, league_id: m.league_id }, true, { seasons: () => m.rows.filter(r => r.id && r.label.trim()).map(r => [r.id, seasonName(r, checkTitle)]), taggable: () => m.rows.filter(r => r.id && r.label.trim() && !locked(r)).map(r => [r.id, seasonName(r, checkTitle)]), onChange: async () => { await loadFiles(); drawSeasons(); } })) : el('p', { class: 'muted' }, 'Save first, then attach screenshots or phone recordings.')),
-        card('Extra proof links (optional)',
-          el('p', { class: 'muted small' }, staff ? 'Links don’t count as proof. Use them to double-check a season that looks off.' : 'Optional. A Twitch clip, YouTube video or Discord message for any season. Staff use these to double-check; your screenshots are still required.'),
-          linksBox),
+        settings.vodRequired
+          ? card('VOD links (required)',
+              el('p', { class: 'muted small' }, staff
+                ? 'Watch each VOD before ticking Verified. Check: one continuous take, Activision ID shown on the profile, and this season’s rank, W/L and K/D match what’s entered.'
+                : `Required for every season: a link to your video on ${VOD_HOSTS} (public or unlisted). One take, no cuts: start on your profile with your Activision ID showing, then each season’s rank and Combat Record. One video can cover every season; paste the same link on each.`),
+              linksBox)
+          : card('Extra proof links (optional)',
+              el('p', { class: 'muted small' }, staff ? 'Links don’t count as proof. Use them to double-check a season that looks off.' : 'Optional. A Twitch clip, YouTube video or Discord message for any season. Staff use these to double-check; your screenshots are still required.'),
+              linksBox),
         staff ? null : card('Your checklist', checklistBox), declCard,
         el('div', { class: 'actions' }, actions)),
       staff ? el('aside', { class: 'card' }, preview) : null));
@@ -859,7 +880,7 @@ async function viewCheck(id) {
 
 function seasonTable(seasons, settings, checkTitle, staffView, files) {
   return el('div', { class: 'scroll' }, el('table', {},
-    el('thead', {}, el('tr', {}, ['Season', 'Policy', 'Peak', 'W–L', 'K/D', 'Screenshot', 'Extra link', 'Verified'].map(h => el('th', {}, h)))),
+    el('thead', {}, el('tr', {}, ['Season', 'Policy', 'Peak', 'W–L', 'K/D', 'Screenshot', settings?.vodRequired ? 'VOD' : 'Extra link', 'Verified'].map(h => el('th', {}, h)))),
     el('tbody', {}, seasons.map(s => {
       const pol = seasonPolicy({ title: s.title_id, label: s.label }, settings, checkTitle);
       return el('tr', {},
@@ -869,7 +890,7 @@ function seasonTable(seasons, settings, checkTitle, staffView, files) {
         el('td', {}, `${s.wins ?? '?'}–${s.losses ?? '?'}`),
         el('td', {}, s.kd != null ? Number(s.kd).toFixed(2) : '—'),
         el('td', {}, shotCell(s, files)),
-        el('td', {}, s.evidence_url ? el('a', { href: s.evidence_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : el('span', { class: 'muted' }, '—')),
+        el('td', {}, s.evidence_url ? el('a', { href: s.evidence_url, target: '_blank', rel: 'noopener noreferrer' }, settings?.vodRequired ? 'Watch VOD' : 'Open') : el('span', { class: settings?.vodRequired ? 'warn' : 'muted' }, settings?.vodRequired ? 'Missing' : '—')),
         el('td', {}, s.verified ? (staffView ? el('span', {}, nameOf(s.verified_by), el('br'), el('span', { class: 'small muted' }, fmt(s.verified_at))) : '✓') : el('span', { class: 'warn' }, 'No')));
     }))));
 }
@@ -1108,6 +1129,7 @@ function viewPolicy() {
     reviewOnly: el('input', { value: (s.reviewOnly || []).join(', '), placeholder: 'BO7 S4' }),
     countSeasons: el('input', { value: (s.countSeasons || []).join(', '), placeholder: 'Blank = every season of the ticked titles' }),
     scanSeasons: el('input', { value: (s.scanSeasons || []).join(', '), placeholder: 'Blank = off' }),
+    vodRequired: el('input', { type: 'checkbox', checked: !!s.vodRequired }),
     declarations: el('textarea', { rows: 3, value: (s.declarations || []).map(d => d.label).join('\n'), placeholder: 'Active or former CCL or U18 player' }),
     announcement: el('textarea', { rows: 14, value: s.announcement || '', placeholder: '# Season 1\nBuy-ins, format, dates… (headings with #, lists with -, **bold**)' }),
   };
@@ -1169,7 +1191,7 @@ function viewPolicy() {
       capB: f.capB.value, capC: f.capC.value, minB: n(f.minB.value), minC: n(f.minC.value),
       minCombinedB: n(f.minCombinedB.value) || 0, minCombinedC: n(f.minCombinedC.value) || 0,
       minS: n(f.minS.value), threshold: n(f.threshold.value), kdReview: n(f.kdReview.value) || 0,
-      reviewOnly: list(f.reviewOnly.value), countSeasons: list(f.countSeasons.value), scanSeasons: list(f.scanSeasons.value),
+      reviewOnly: list(f.reviewOnly.value), countSeasons: list(f.countSeasons.value), scanSeasons: list(f.scanSeasons.value), vodRequired: f.vodRequired.checked,
       countTitles: countTitles.length ? countTitles : [cur.value], declarations, rules,
       announcement: f.announcement.value.slice(0, 8000),
     };
@@ -1190,7 +1212,8 @@ function viewPolicy() {
       el('p', { class: 'muted small', style: 'margin:12px 0 4px' }, 'Titles whose seasons count toward eligibility'), countBox,
       el('label', { style: 'margin-top:12px' }, 'Only count these seasons (comma separated, e.g. BO7 S2, BO7 S3)', f.countSeasons),
       el('label', { style: 'margin-top:12px' }, 'Require a Combat Record screenshot the site reads (comma separated, e.g. BO7 S2, BO7 S3). Players can’t type W/L or K/D for these, and can’t send until the screenshot shows the right season tab.', f.scanSeasons),
-      el('label', { style: 'margin-top:12px' }, 'Review-only seasons (shown and flagged, never counted)', f.reviewOnly)),
+      el('label', { style: 'margin-top:12px' }, 'Review-only seasons (shown and flagged, never counted)', f.reviewOnly),
+      el('label', { style: 'margin-top:12px;display:flex;align-items:center;gap:8px;color:var(--ink)' }, f.vodRequired, `Require a VOD rank check for every season (a ${VOD_HOSTS} video link). Staff can’t tick Verified without one.`)),
     card('Divisions',
       el('div', { class: 'grid' }, el('label', {}, 'Top division name (no rank cap)', names.A), el('label', {}, 'Middle division name', names.B), el('label', {}, 'Lowest division name', names.C)),
       el('div', { class: 'grid', style: 'margin-top:12px' },

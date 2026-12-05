@@ -56,6 +56,7 @@ In the SQL Editor, run these in order (each once):
 3. `supabase/update-3.sql`: caps uploads at 20 files per submission.
 4. `supabase/focus-season1.sql`: **only after FOCUS is added in `leagues.sql`**. Sets Open / Uppers / Lowers, their restrictions and the Season 1 announcement.
 5. `supabase/screenshot-scan.sql`: BO7 Season 2 and Season 3 need a Combat Record screenshot that the site reads (see *Screenshot reading* below).
+6. `supabase/blacksite-vod.sql`: Blacksite requires a VOD rank check for every season — a Twitch, YouTube or Medal link. Players can’t send without one and staff can’t tick *Verified* without one. Any league can turn this on or off under **Policy → Title and seasons**. Redeploy the `api` function after pulling this change.
 
 ### 4. Create the Discord application
 

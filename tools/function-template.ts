@@ -162,7 +162,7 @@ async function submit(user: any, body: any) {
   const input = {
     player: c.player_tag, title: c.title_id, ranks: title?.ranks, settings: lg?.settings ?? {},
     extras: { ...(c.extras ?? {}), verified: !!c.extras_verified },
-    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd == null ? null : Number(r.kd), verified: r.verified, proof: hasProof(r, files) })),
+    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, kd: r.kd == null ? null : Number(r.kd), verified: r.verified, proof: hasProof(r, files), vodUrl: r.evidence_url })),
   };
   const result = assess(input, c.requested_group);
   const assessment = { ...result, totals: totals(input), divisions: assessAll(input), settings: input.settings, computed_at: new Date().toISOString() };
@@ -239,15 +239,15 @@ async function playerSend(user: any, body: any) {
   const { data: rows } = await db.from('check_seasons').select('id,title_id,label,peak_rank,wins,losses,kd,evidence_url').eq('check_id', c.id).order('position');
   const files = await proofFiles(c);
   if (!rows?.length && !c.extras?.noHistory) throw new HttpError(400, 'Add at least one season, or tick "I have no ranked history to show".');
-  const gaps = (rows ?? []).map((r: any, i: number) => {
-    const miss = seasonGaps({ label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, proof: hasProof(r, files) }, null);
-    return miss.length ? `${String(r.label || '').trim() || 'Season ' + (i + 1)}: add ${miss.join(', ')}.` : null;
-  }).filter(Boolean);
-  if (gaps.length) throw new HttpError(400, gaps.slice(0, 3).join(' '));
   const [{ data: lg }, { data: ttl }] = await Promise.all([
     db.from('leagues').select('name,settings').eq('id', c.league_id).single(),
     db.from('titles').select('ranks').eq('id', c.title_id).single(),
   ]);
+  const gaps = (rows ?? []).map((r: any, i: number) => {
+    const miss = seasonGaps({ label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, proof: hasProof(r, files), vodUrl: r.evidence_url }, null, lg?.settings ?? {});
+    return miss.length ? `${String(r.label || '').trim() || 'Season ' + (i + 1)}: add ${miss.join(', ')}.` : null;
+  }).filter(Boolean);
+  if (gaps.length) throw new HttpError(400, gaps.slice(0, 3).join(' '));
   // Scan seasons: each needs a screenshot the site read with the right season tab, and W/L and K/D exactly as read.
   const scanMiss = scanGaps(rows ?? [], files, lg?.settings ?? {}, c.title_id, c.extras);
   if (scanMiss.length) throw new HttpError(400, scanMiss.slice(0, 2).join(' '));
@@ -255,7 +255,7 @@ async function playerSend(user: any, body: any) {
   // The player's agreement and their checklist at send time, stamped by the server so neither can be edited from the site.
   const { sent: _old, ...extras } = c.extras ?? {};
   const list = playerChecklist({ title: c.title_id, ranks: ttl?.ranks, settings: lg?.settings ?? {}, extras,
-    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: true, proof: hasProof(r, files) })) }, c.requested_group);
+    seasons: (rows ?? []).map((r: any) => ({ title: r.title_id, label: r.label, rank: r.peak_rank, w: r.wins, l: r.losses, verified: true, proof: hasProof(r, files), vodUrl: r.evidence_url })) }, c.requested_group);
   const warnings = [...list.filter((i: any) => !i.ok).map((i: any) => String(i.text)), ...photoManual(rows ?? [], files, lg?.settings ?? {}, c.title_id)].map((t: string) => t.slice(0, 200)).slice(0, 10);
   const sent = { agreed: true, agreed_at: new Date().toISOString(), agreed_by: who.name, activision_id: c.player_tag, policy: DECLARATION.version, warnings };
   const { error: xerr } = await db.from('checks').update({ extras: { ...extras, sent } }).eq('id', c.id).eq('status', 'player_draft');
